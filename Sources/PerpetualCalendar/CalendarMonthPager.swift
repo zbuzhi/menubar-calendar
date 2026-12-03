@@ -15,7 +15,7 @@ struct CalendarMonthPager<Content: View>: View {
     let reduced: Bool
     let navigate: (Int) -> Void
     @ViewBuilder let content: (Date) -> Content
-    private let width: CGFloat = 388
+    var width: CGFloat = CalendarMetrics.panelWidth - CalendarMetrics.gridInset * 2
     private let duration = 0.24
     @LocalState private var offset: CGFloat = 0
     @LocalState private var tracking = false
@@ -26,13 +26,13 @@ struct CalendarMonthPager<Content: View>: View {
     private var current: Date { calendar.dateInterval(of:.month,for:month)!.start }
     private func adjacent(_ step: Int) -> Date? {
         guard let date = calendar.date(byAdding:.month,value:step,to:current),
-              (1901...2100).contains(calendar.component(.year,from:date)) else { return nil }
+              CalendarEngine.supportedYears.contains(calendar.component(.year,from:date)) else { return nil }
         return date
     }
     private var height: CGFloat? {
         guard let start = heights[current] else { return nil }
         guard offset != 0, let next = adjacent(offset < 0 ? 1 : -1), let end = heights[next] else { return start }
-        return start + (end - start) * min(1,abs(offset) / width)
+        return start + (end - start) * min(1,abs(offset) / max(1,width))
     }
     var body: some View {
         page(current)
@@ -54,6 +54,7 @@ struct CalendarMonthPager<Content: View>: View {
             .onPreferenceChange(MonthPageHeights.self) { heights = $0 }
             .onChange(of:month) { _ in reset() }
             .onChange(of:reduced) { _ in reset() }
+            .onChange(of:width) { _ in reset() }
             .onDisappear { reset() }
     }
     private func page(_ date: Date) -> some View {
@@ -72,7 +73,7 @@ struct CalendarMonthPager<Content: View>: View {
         withTransaction(transaction) { offset = adjacent(distance < 0 ? 1 : -1) == nil ? bounded * 0.15 : bounded }
     }
     private func ended(_ distance: CGFloat, _ cancelled: Bool) {
-        guard !settling else { return }
+        guard tracking, !settling else { return }
         tracking = false
         let proposed = cancelled ? 0 : MonthSwipe.step(for:distance)
         let step = proposed != 0 && adjacent(proposed) != nil ? proposed : 0
@@ -119,21 +120,20 @@ struct CalendarTrackpadSwipe: NSViewRepresentable {
                       window.isVisible, !self.isHiddenOrHasHiddenAncestor,
                       event.hasPreciseScrollingDeltas,
                       !event.phase.isEmpty || !event.momentumPhase.isEmpty else { return event }
+                let momentum = event.phase.isEmpty && !event.momentumPhase.isEmpty
+                guard momentum || !event.phase.intersection([.began,.changed,.ended,.cancelled]).isEmpty else { return event }
                 let inside = self.visibleRect.contains(self.convert(event.locationInWindow,from:nil))
-                // Once a gesture starts here, finish it even if the pointer leaves the grid.
-                guard inside || self.gesture.isActive || (!event.momentumPhase.isEmpty && self.gesture.capturesMomentum) else { return event }
-                if event.phase.contains(.began) && !inside { return event }
                 let phase: MonthSwipe.Phase = event.phase.contains(.cancelled) ? .cancelled :
                     event.phase.contains(.ended) ? .ended : event.phase.contains(.began) ? .began : .changed
                 return self.receive(x:event.scrollingDeltaX,y:event.scrollingDeltaY,phase:phase,
-                                    momentum:event.phase.isEmpty && !event.momentumPhase.isEmpty) ? nil : event
+                                    momentum:momentum,inside:inside) ? nil : event
             }
         }
-        @discardableResult func receive(x: CGFloat, y: CGFloat, phase: MonthSwipe.Phase, momentum: Bool = false) -> Bool {
+        @discardableResult func receive(x: CGFloat, y: CGFloat, phase: MonthSwipe.Phase, momentum: Bool = false, inside: Bool = true) -> Bool {
             guard let configuration else { return false }
             if !momentum {
                 if phase == .began || (!inGesture && phase == .changed) {
-                    gesture.reset(); inGesture = true; suppressed = !configuration.enabled
+                    gesture.reset(); inGesture = true; suppressed = !inside || !configuration.enabled
                 }
             }
             defer { if !momentum && (phase == .ended || phase == .cancelled) { inGesture = false } }

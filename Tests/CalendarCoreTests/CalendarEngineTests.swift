@@ -12,6 +12,15 @@ func XCTAssertNil<T>(_ value: T?, file: StaticString = #filePath, line: UInt = #
 
 final class CalendarEngineTests {
     let e = CalendarEngine()
+    func testSupportedDateInput() {
+        XCTAssertEqual(e.supportedDate(from:" \t2028-02-29\n"),e.date(2028,2,29,hour:0))
+        XCTAssertEqual(e.supportedDate(from:"1901-01-01"),e.supportedDates.lowerBound)
+        XCTAssertEqual(e.supportedDate(from:"2100-12-31"),e.date(2100,12,31,hour:0))
+        for input in ["1900-12-31","2101-01-01","2025-02-29","2100-02-29","2028-04-31","2028-00-00",
+                      "2028-1-1","2028/02/29","2028-+2-29","2028- 2-29","２０２８-０２-２９","  "] {
+            XCTAssertNil(e.supportedDate(from:input))
+        }
+    }
     func testLunarNewYearAndLeapMonth() {
         let before = e.lunar(e.date(2026,2,16)), after = e.lunar(e.date(2026,2,17))
         XCTAssertEqual(before.yearName,"乙巳"); XCTAssertEqual(before.animal,"蛇")
@@ -62,6 +71,17 @@ final class CalendarEngineTests {
         XCTAssertEqual(DateFormats.render("{cnShortYear}.{cnMonth}.{cnDay}",date:date,engine:e),"二六.十.二十一")
         XCTAssertEqual(DateFormats.render("{yyyy}-{MM}-{dd}[ · {term}]",date:date,engine:e),"2026-10-21")
         XCTAssertEqual(DateFormats.render("{yyyy}-{MM}-{dd}[ · {term}]",date:e.date(2026,10,23),engine:e),"2026-10-23 · 霜降")
+        XCTAssertEqual(DateFormats.render("{HH}[ · 节气 {term}] / {HH} {unknown}",date:date,engine:e),"20 / 20 {unknown}")
+        XCTAssertEqual(DateFormats.render("👨‍👩‍👧[ · 节气 {term}]\r\n{dd}",date:e.date(2026,10,23),engine:e),"👨‍👩‍👧 · 节气 霜降 23")
+        let editable = "👨‍👩‍👧 {yyyy}-{MM} [ · {term}] {"
+        XCTAssertEqual(DateFormats.templateParts(editable).joined(),editable)
+        XCTAssertEqual(DateFormats.templateParts(editable).first,"👨‍👩‍👧")
+        XCTAssertEqual(DateFormats.templateParts(editable).last,"{")
+        XCTAssertEqual(DateFormats.render(String(repeating:"日",count:161),date:date,engine:e).count,160)
+        XCTAssertEqual(DateFormats.refreshInterval(for:"{yyyy}-{MM}-{dd}"),60)
+        XCTAssertEqual(DateFormats.refreshInterval(for:"{HH}:{mm}"),60)
+        XCTAssertEqual(DateFormats.refreshInterval(for:"{HH}:{mm}:{ss}"),1)
+        XCTAssertEqual(DateFormats.refreshInterval(for:"{HH}:{mm}[:{ss}]"),1)
     }
     func testSolarTermModelAndDayOne() {
         let events = SolarTerms.events(year:2026,engine:e)
@@ -78,7 +98,25 @@ final class CalendarEngineTests {
         XCTAssertEqual(h.status(e.date(2026,10,10),engine:e)?.status,.work)
         XCTAssertEqual(h.status(e.date(2026,10,1),engine:e)?.status,.rest)
         XCTAssertEqual(h.workDays(from:e.date(2026,10,1),to:e.date(2026,10,10),engine:e),3)
+        XCTAssertEqual(h.workDays(from:e.date(2026,10,10),to:e.date(2026,10,1),engine:e),3)
+        XCTAssertEqual(h.workDays(from:e.date(2027,1,1,hour:0),to:e.date(2027,1,1,hour:23),engine:e),0)
         XCTAssertNil(h.workDays(from:e.date(2026,12,31),to:e.date(2027,1,2),engine:e))
+        let yearStart = e.date(2026,1,1), yearEnd = e.date(2026,12,31)
+        let expected = (1...e.days(from:yearStart,to:yearEnd)).filter { offset in
+            let day = e.addingDays(offset,to:yearStart)
+            return h.status(day,engine:e).map { $0.status == .work } ?? !e.calendar.isDateInWeekend(day)
+        }.count
+        XCTAssertEqual(h.workDays(from:yearStart,to:yearEnd,engine:e),expected)
+        XCTAssertEqual(h.workDays(from:yearEnd,to:yearStart,engine:e),expected)
+        XCTAssertEqual(h.nextBreak(after:e.date(2026,10,1),engine:e)?.date,e.date(2026,10,1,hour:0))
+        XCTAssertEqual(h.nextBreak(after:e.date(2026,2,14),engine:e)?.name,"春节")
+        XCTAssertNil(h.nextBreak(after:e.date(2026,10,10),engine:e))
+        XCTAssertNil(h.nextBreak(after:e.date(2027,1,1),engine:e))
+        var singleBreak = h
+        singleBreak.entries = ["2026-12-31":h.entries["2026-10-01"]!]
+        let end = e.date(2026,12,31,hour:0)
+        XCTAssertEqual(singleBreak.nextBreak(after:e.addingDays(-369,to:end),engine:e)?.date,end)
+        XCTAssertNil(singleBreak.nextBreak(after:e.addingDays(-370,to:end),engine:e))
     }
     func testSettingsPlacementPreservesCalendarAtEitherEdge() {
         let screen = CGRect(x:0,y:0,width:1440,height:875)
@@ -103,6 +141,27 @@ final class CalendarEngineTests {
             XCTAssertTrue(placement.settingsWidth >= 320)
             XCTAssertTrue(placement.settingsOnLeft)
         }
+        let narrow = CGRect(x:-480,y:50,width:390,height:540)
+        let short = CGRect(x:0,y:0,width:800,height:145)
+        for screen in [narrow,short] {
+            let anchor = CGRect(x:screen.maxX-70,y:screen.maxY+4,width:60,height:24)
+            let placement = WorkspacePlacement(anchor:anchor,visibleFrame:screen,calendarHeight:690,settings:true)
+            XCTAssertTrue(screen.contains(placement.frame))
+            XCTAssertTrue(placement.calendarWidth <= screen.width)
+            XCTAssertTrue(placement.calendarHeight > 0 && placement.settingsHeight > 0)
+            XCTAssertEqual(placement.calendarHeight+placement.settingsHeight+1,placement.frame.height)
+        }
+        let secondary = CGRect(x:-1440,y:100,width:1440,height:875)
+        let offset = CGRect(x:-63.75,y:979.25,width:51,height:24)
+        for scale: CGFloat in [1,2] {
+            let placement = WorkspacePlacement(anchor:offset,visibleFrame:secondary,calendarHeight:690,settings:false,scale:scale)
+            XCTAssertEqual(placement.frame.minX * scale,(placement.frame.minX * scale).rounded())
+            XCTAssertEqual(placement.frame.maxY * scale,(placement.frame.maxY * scale).rounded())
+            XCTAssertTrue(secondary.contains(placement.frame))
+        }
+        let hiddenMenu = WorkspacePlacement(anchor:.zero,visibleFrame:secondary,calendarHeight:690,settings:true)
+        XCTAssertEqual(hiddenMenu.frame.maxY,secondary.maxY - 4)
+        XCTAssertTrue(secondary.contains(hiddenMenu.frame))
     }
     func testHoverSpringCanReverseWithoutResettingVelocity() {
         var spring = HoverSpring(position:.zero)
@@ -135,6 +194,12 @@ final class CalendarEngineTests {
         XCTAssertEqual(CalendarMetrics.iconSize(-10),CalendarMetrics.iconSizeRange.lowerBound)
         XCTAssertEqual(CalendarMetrics.iconSize(.nan),6)
         XCTAssertEqual(CalendarMetrics.iconSize(.infinity),6)
+        XCTAssertEqual(CalendarMetrics.dayCellHeight(compact:true,icons:false,secondaryLabels:false),32)
+        XCTAssertEqual(CalendarMetrics.dayCellHeight(compact:true,icons:false,secondaryLabels:true),43)
+        XCTAssertEqual(CalendarMetrics.dayCellHeight(compact:true,icons:true,secondaryLabels:true),58)
+        XCTAssertTrue(e.supportedDates.contains(e.date(1901,1,1,hour:0)))
+        XCTAssertTrue(e.supportedDates.contains(e.date(2100,12,31,hour:23,minute:59)))
+        XCTAssertTrue(!e.supportedDates.contains(e.date(2101,1,1,hour:0)))
     }
     func testThemeAccentsRemainReadable() {
         XCTAssertEqual(Set(ThemeColors.names).count,12)
@@ -220,6 +285,7 @@ if CommandLine.arguments.contains("--live-holidays") {
     return
 }
 let checks = CalendarEngineTests()
+checks.testSupportedDateInput(); print("Checked: strict date input, leap days and supported year boundaries")
 checks.testLunarNewYearAndLeapMonth(); print("Checked: testLunarNewYearAndLeapMonth")
 checks.testMonthGridDoesNotDropSixthWeek(); print("Checked: testMonthGridDoesNotDropSixthWeek")
 checks.testZodiacBoundaryAndYearRollover(); print("Checked: testZodiacBoundaryAndYearRollover")
@@ -242,5 +308,5 @@ checkNoteActions()
 checkMonthSwipes()
 await checkHolidayRepository()
 checkBelowPlacement()
-if failures > 0 { print("FAILED: \(failures) assertions"); exit(1) }; print("All 22 check groups passed.")
+if failures > 0 { print("FAILED: \(failures) assertions"); exit(1) }; print("All 23 check groups passed.")
 } }

@@ -6,7 +6,7 @@ export SWIFTPM_MODULECACHE_OVERRIDE="$PWD/.build/module-cache"
 architectures=(--arch arm64 --arch x86_64)
 if [[ "${1:-}" == "--native" ]]; then architectures=(); fi
 swift build "${architectures[@]}" -c release --product PerpetualCalendar --disable-sandbox -debug-info-format none --cache-path "$PWD/.build/shared-cache" --config-path "$PWD/.build/config" --security-path "$PWD/.build/security" --manifest-cache local
-app="$PWD/dist/不知时日历.app"
+app="$PWD/.build/local-app.noindex/不知时日历.app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 bin_path=$(swift build "${architectures[@]}" -c release --show-bin-path --disable-sandbox --cache-path "$PWD/.build/shared-cache" --config-path "$PWD/.build/config" --security-path "$PWD/.build/security" --manifest-cache local)
 cp "$bin_path/PerpetualCalendar" "$app/Contents/MacOS/PerpetualCalendar.new"
@@ -36,4 +36,20 @@ else
 fi
 codesign --verify --deep --strict "$app"
 lipo -archs "$app/Contents/MacOS/PerpetualCalendar"
+archive="$PWD/dist/不知时日历-macOS.zip"
+staging=$(mktemp -d "$PWD/dist/.package.XXXXXXXX")
+trap 'rm -f -- "$staging/package.zip"; rmdir -- "$staging"' EXIT
+ditto -c -k --sequesterRsrc --keepParent "$app" "$staging/package.zip"
+unzip -tq "$staging/package.zip"
+mv -f -- "$staging/package.zip" "$archive"
+
+# Retire the old app names and architecture-specific local packages.
+for name in 万年历 日历 不知时日历; do
+    rm -f -- "$PWD/dist/$name-macOS-arm64.zip" "$PWD/dist/$name-macOS-universal.zip"
+done
+rm -rf -- "$PWD/dist/万年历.app" "$PWD/dist/日历.app"
+for old_archive in "$PWD"/dist/test-builds/menubar-calendar-*.zip(N); do
+    rm -f -- "$old_archive"
+done
 print "已构建：$app"
+print "最新安装包：$archive"

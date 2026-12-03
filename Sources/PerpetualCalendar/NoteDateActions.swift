@@ -1,10 +1,11 @@
 import SwiftUI
 import CalendarCore
 
-enum NoteMoveDestination { case today, tomorrow, custom }
+enum NoteMoveDestination { case today, tomorrow, nextDay, custom }
 enum NoteNotice {
     case deleted(NoteDeletion)
     case moved(Date,Int)
+    case postponed(Int?)
 }
 
 struct NoteMoveDatePicker: View {
@@ -18,6 +19,7 @@ struct NoteMoveDatePicker: View {
         VStack(alignment:.leading,spacing:16) {
             Text(count == 1 ? "移动小记" : "移动 \(count) 条小记").font(.headline)
             DatePicker("移到",selection:$chosenDate,displayedComponents:.date)
+                .environment(\.calendar,state.engine.calendar)
                 .environment(\.timeZone,state.engine.calendar.timeZone)
             Text("正文、标签、完成状态和预计完成时刻都会保留。")
                 .font(.system(size:11)).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)

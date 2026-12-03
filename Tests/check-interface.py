@@ -30,6 +30,8 @@ with tempfile.TemporaryDirectory(prefix='calendar-interface-') as directory:
                     '-Xlinker', '-rpath', '-Xlinker', '@executable_path/../Frameworks', str(root / 'CalendarCore.o'),
                     *map(str, sorted((ROOT / 'Sources/PerpetualCalendar').glob('*.swift'))),
                     str(ROOT / 'Tests/InteractionChecks.swift'), str(ROOT / 'Tests/MonthPagingChecks.swift'),
+                    str(ROOT / 'Tests/CalendarCopyChecks.swift'), str(ROOT / 'Tests/NoteCopyChecks.swift'),
+                    str(ROOT / 'Tests/NoteRescheduleChecks.swift'), str(ROOT / 'Tests/NoteHintChecks.swift'),
                     '-o', str(macos / 'Checks')], check=True, env=env)
     info = plistlib.loads((ROOT / 'Resources/Info.plist').read_bytes())
     info.update(CFBundleIdentifier='org.menubar-calendar.interface-checks.' + uuid.uuid4().hex,
@@ -40,19 +42,25 @@ with tempfile.TemporaryDirectory(prefix='calendar-interface-') as directory:
     subprocess.run(['codesign', '--verify', '--deep', '--strict', str(app)], check=True)
     # Launch as a GUI app so macOS grants the same activation/focus behavior as a normal launch.
     # `open -W` doesn't propagate the application's exit status, so require an explicit success file.
-    result = root / 'checks-passed'
-    output = root / 'checks-stdout.log'
-    errors = root / 'checks-stderr.log'
-    command = ['open', '-n', '-W', '--stdout', str(output), '--stderr', str(errors)]
-    if 'CALENDAR_NOTE_TEST_OUTPUT' in env:
-        command += ['--env', 'CALENDAR_NOTE_TEST_OUTPUT=' + env['CALENDAR_NOTE_TEST_OUTPUT']]
-    command += [str(app), '--args', *sys.argv[1:], '--result-file', str(result)]
-    try:
-        subprocess.run(command, check=True, env=env, timeout=30)
-    finally:
-        if output.exists():
-            sys.stdout.write(output.read_text())
-        if errors.exists():
-            sys.stderr.write(errors.read_text())
-    if not result.exists() or result.read_text() != 'passed':
-        raise RuntimeError('Native interface checks failed; see the assertion above.')
+    # Window handoff needs fresh AppKit key-window state after the main fixture removes its delegate.
+    runs = [sys.argv[1:]] if sys.argv[1:] else [[], ['--verify-note-handoff']]
+    failures = []
+    for index, arguments in enumerate(runs):
+        result = root / f'checks-{index}-passed'
+        output = root / f'checks-{index}-stdout.log'
+        errors = root / f'checks-{index}-stderr.log'
+        command = ['open', '-n', '-W', '--stdout', str(output), '--stderr', str(errors)]
+        if 'CALENDAR_NOTE_TEST_OUTPUT' in env:
+            command += ['--env', 'CALENDAR_NOTE_TEST_OUTPUT=' + env['CALENDAR_NOTE_TEST_OUTPUT']]
+        command += [str(app), '--args', *arguments, '--result-file', str(result)]
+        try:
+            subprocess.run(command, check=True, env=env, timeout=60)
+        finally:
+            if output.exists():
+                print(output.read_text(), end='', flush=True)
+            if errors.exists():
+                sys.stderr.write(errors.read_text())
+        if not result.exists() or result.read_text() != 'passed':
+            failures.append(' '.join(arguments) or 'main suite')
+    if failures:
+        raise RuntimeError('Native interface checks failed: ' + ', '.join(failures))

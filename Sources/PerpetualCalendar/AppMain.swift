@@ -12,7 +12,14 @@ final class TransparentHostingView<Content: View>: NSHostingView<Content> {
     override var isOpaque: Bool { false }
 }
 
-@MainActor final class AppDelegate: NSObject, NSApplicationDelegate {
+@MainActor final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
+    private struct StatusDisplay: Equatable {
+        let template: String
+        let isoWeek: Bool
+        let bold: Bool
+        let tick: Double
+    }
+    private var lastStatusDisplay: StatusDisplay?
     let state = AppState()
     var statusItem: NSStatusItem!
     var noteWindow: NoteWindowController?
@@ -20,13 +27,14 @@ final class TransparentHostingView<Content: View>: NSHostingView<Content> {
     var stateSubscription: AnyCancellable?
     var globalClickMonitor: Any?
     var layoutPending = false
-    var timer: Timer?
+    private var panelAnchor: NSRect?
+    private(set) var timer: Timer?
     var workspaceObserver: NSObjectProtocol?
     var dateObserver: NSObjectProtocol?
+    private var systemTimeObservers: [NSObjectProtocol] = []
     var keyMonitor: Any?
     var hotKey: EventHotKeyRef?
     var eventHandler: EventHandlerRef?
-    var lastSelectionDay: String?
     func applicationDidFinishLaunching(_ notification: Notification) {
         #if DEBUG || CALENDAR_PREVIEWS
         if let index = ProcessInfo.processInfo.arguments.firstIndex(of:"--render-preview"), ProcessInfo.processInfo.arguments.count > index + 1 {
@@ -41,7 +49,8 @@ final class TransparentHostingView<Content: View>: NSHostingView<Content> {
         statusItem.button?.target = self
         statusItem.button?.action = #selector(statusClicked)
         statusItem.button?.sendAction(on:[.leftMouseUp,.rightMouseUp])
-        statusItem.button?.toolTip = AppBrand.name + " · ⌃⌥空格打开 · 右键复制"
+        statusItem.button?.cell?.lineBreakMode = .byTruncatingTail
+        state.calendarVisible = false
         panel = CalendarPanel(contentRect:NSRect(x:0,y:0,width:420,height:700),styleMask:[.borderless,.nonactivatingPanel],backing:.buffered,defer:false)
         panel.title = AppBrand.name
         panel.isReleasedWhenClosed = false
@@ -56,61 +65,118 @@ final class TransparentHostingView<Content: View>: NSHostingView<Content> {
         state.onNoteClose = { [weak self] in self?.state.noteEditorDate = nil }
         state.onNotePinChange = { [weak self] in
             guard let self else { return }
+            let wasEditingNote = self.noteWindow?.panel.isKeyWindow == true
             self.noteWindow?.updatePin()
-            if self.state.notePinned { self.hidePanel() }
+            if self.state.notePinned && self.panel.isVisible { self.hidePanel() }
+            if wasEditingNote { self.noteWindow?.panel.makeKeyAndOrderFront(nil) }
         }
         state.onNoteResetSize = { [weak self] in self?.noteWindow?.resetSize() }
         state.onSettings = { [weak self] in self?.toggleSettings() }
         state.onShowSettings = { [weak self] in self?.showSettings() }
-        state.onPreferencesChange = { [weak self] in self?.updateStatus() }
+        state.onShowCalendarFromNote = { [weak self] in self?.showPopover(fromNote:true) }
+        state.onPreferencesChange = { [weak self] in
+            self?.updateStatus()
+            self?.scheduleStatusTimer()
+            self?.noteWindow?.updateAppearance()
+        }
         stateSubscription = state.objectWillChange.sink { [weak self] _ in self?.scheduleLayout() }
         globalClickMonitor = NSEvent.addGlobalMonitorForEvents(matching:[.leftMouseDown,.rightMouseDown]) { [weak self] _ in
             MainActor.assumeIsolated {
                 self?.handleOutsideClick(at:NSEvent.mouseLocation)
             }
         }
+        registerHotkey()
         updateStatus()
-        timer = Timer.scheduledTimer(withTimeInterval:1,repeats:true) { [weak self] _ in MainActor.assumeIsolated { self?.updateStatus() } }
-        if let timer { RunLoop.main.add(timer,forMode:.common) }
-        workspaceObserver = NSWorkspace.shared.notificationCenter.addObserver(forName:NSWorkspace.didWakeNotification,object:nil,queue:.main) { [weak self] _ in MainActor.assumeIsolated { self?.updateStatus() } }
+        scheduleStatusTimer()
+        workspaceObserver = NSWorkspace.shared.notificationCenter.addObserver(forName:NSWorkspace.didWakeNotification,object:nil,queue:.main) { [weak self] _ in MainActor.assumeIsolated { self?.refreshSystemTime() } }
         dateObserver = NotificationCenter.default.addObserver(forName:.NSCalendarDayChanged,object:nil,queue:.main) { [weak self] _ in MainActor.assumeIsolated { self?.updateStatus() } }
+        for name in [Notification.Name.NSSystemClockDidChange,.NSSystemTimeZoneDidChange] {
+            systemTimeObservers.append(NotificationCenter.default.addObserver(forName:name,object:nil,queue:.main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.refreshSystemTime() }
+            })
+        }
         installEditMenu()
         installKeyboard()
-        registerHotkey()
         if ProcessInfo.processInfo.arguments.contains("--show") { DispatchQueue.main.asyncAfter(deadline:.now()+0.5) { self.showPopover() } }
         if ProcessInfo.processInfo.arguments.contains("--settings") { showSettings() }
     }
-    func updateStatus() {
-        let now = Date()
-        let value = state.render(state.preferences.menuTemplate,at:now)
-        statusItem.button?.title = value.isEmpty ? AppBrand.name : value
-        statusItem.button?.font = NSFont.monospacedDigitSystemFont(ofSize:12,weight:state.usesBoldText ? .semibold : .regular)
-        statusItem.button?.setAccessibilityLabel("日历，"+value)
-        let today = state.engine.key(now)
-        if let lastSelectionDay, lastSelectionDay != today, state.engine.key(state.selected) == lastSelectionDay { state.today() }
-        lastSelectionDay = today
+    func refreshSystemTime(at now: Date = Date()) {
+        lastStatusDisplay = nil
+        state.clockStart = now
+        updateStatus(at:now)
+        scheduleStatusTimer(reset:true)
+    }
+    private func scheduleStatusTimer(reset: Bool = false) {
+        guard let panel else { return }
+        // While open, also track movement of the menu bar anchor.
+        let interval = panel.isVisible ? 1 : DateFormats.refreshInterval(for:state.preferences.menuTemplate)
+        guard reset || timer?.timeInterval != interval else { return }
+        timer?.invalidate()
+        let nextTick = (floor(Date().timeIntervalSince1970 / interval) + 1) * interval
+        let timer = Timer(fire:Date(timeIntervalSince1970:nextTick),interval:interval,repeats:true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.updateStatus() }
+        }
+        self.timer = timer
+        RunLoop.main.add(timer,forMode:.common)
+    }
+    func updateStatus(at now: Date = Date()) {
+        state.updateCurrentDay(now)
+        defer {
+            if panel?.isVisible == true && statusItemFrame != panelAnchor { scheduleLayout() }
+        }
+        guard let button = statusItem?.button else { return }
+        let template = state.preferences.menuTemplate
+        let interval = DateFormats.refreshInterval(for:template)
+        let display = StatusDisplay(template:template,isoWeek:state.preferences.isoWeek,bold:state.usesBoldText,
+                                    tick:floor(now.timeIntervalSince1970 / interval))
+        guard display != lastStatusDisplay else { return }
+        lastStatusDisplay = display
+
+        let value = state.render(template,at:now)
+        let title = value.trimmingCharacters(in:.whitespaces).isEmpty ? AppBrand.name : value
+        let font = NSFont.monospacedDigitSystemFont(ofSize:12,weight:display.bold ? .semibold : .regular)
+        if button.font != font { button.font = font }
+        if button.title != title { button.title = title }
+        button.setAccessibilityLabel("日历，"+title)
+        button.toolTip = title + (hotKey == nil ? " · 点击打开" : " · ⌃⌥空格打开") + " · 右键打开小记或复制日期"
+
+        let maxWidth: CGFloat = 240
+        let titleWidth = (title as NSString).size(withAttributes:[.font:font]).width
+        let length = titleWidth + 20 > maxWidth ? maxWidth : NSStatusItem.variableLength
+        if statusItem.length != length {
+            statusItem.length = length
+            if panel?.isVisible == true { scheduleLayout() }
+        }
     }
     var statusItemFrame: NSRect? {
-        guard let button = statusItem.button, let window = button.window else { return nil }
+        guard let button = statusItem?.button, let window = button.window, !button.bounds.isEmpty else { return nil }
         return window.convertToScreen(button.convert(button.bounds,to:nil))
     }
     func handleOutsideClick(at point: NSPoint) {
-        guard !state.pinned, !NoteSaveDialog.isPresenting else { return }
+        guard !NoteSaveDialog.isPresenting else { return }
         // The status-item action handles this click on mouse-up. Closing here
         // on mouse-down would make that action reopen the panel.
         guard statusItemFrame?.contains(point) != true else { return }
-        hidePanel()
+        if panel.isVisible {
+            if !state.pinned { hidePanel() }
+        } else if !state.notePinned, noteWindow?.panel.isVisible == true {
+            state.noteEditorDate = nil
+        }
     }
     @objc func statusClicked() {
         if NSApp.currentEvent?.type == .rightMouseUp { showContextMenu(); return }
         togglePopover()
     }
-    func togglePopover() { if panel.isVisible { hidePanel() } else { showPopover() } }
-    func showPopover() {
+    func togglePopover() { if panel.isVisible { hidePanel(returnToSourceNote:true) } else { showPopover() } }
+    func showPopover(fromNote: Bool = false) {
+        if fromNote || !panel.isVisible { noteWindow?.holdsPositionForCalendar = fromNote }
+        if !state.calendarVisible { state.calendarVisible = true }
+        updateStatus()
         state.refreshHolidays()
         layoutPanel()
         panel.makeKeyAndOrderFront(nil)
-        noteWindow?.updateAnchor(near:panel)
+        scheduleStatusTimer()
+        noteWindow?.calendarFrameChanged(panel)
     }
     func syncNoteWindow() {
         if let date = state.noteEditorDate {
@@ -118,7 +184,20 @@ final class TransparentHostingView<Content: View>: NSHostingView<Content> {
             noteWindow?.show(date:date,near:panel)
         } else { noteWindow?.hide() }
     }
-    func hidePanel() { state.onNoteSave?(); panel.orderOut(nil); noteWindow?.updateAnchor(near:panel); state.settingsPresented = false; if !state.notePinned { state.noteEditorDate = nil } }
+    func hidePanel(returnToSourceNote: Bool = false) {
+        let sourceNote = returnToSourceNote && noteWindow?.holdsPositionForCalendar == true ? noteWindow : nil
+        noteWindow?.holdsPositionForCalendar = false
+        if state.notePinned { state.activeNoteDraft?.save() }
+        panel.orderOut(nil)
+        scheduleStatusTimer()
+        state.calendarVisible = false
+        state.calendarSession = UUID()
+        noteWindow?.updateAnchor(near:panel)
+        state.settingsPresented = false
+        if let sourceNote, sourceNote.panel.isVisible {
+            sourceNote.panel.makeKeyAndOrderFront(nil)
+        } else if !state.notePinned { state.noteEditorDate = nil }
+    }
     func toggleSettings() {
         state.settingsPresented.toggle()
         showPopover()
@@ -126,6 +205,10 @@ final class TransparentHostingView<Content: View>: NSHostingView<Content> {
     func showSettings() {
         state.settingsPresented = true
         showPopover()
+    }
+    func applicationDidChangeScreenParameters(_ notification: Notification) {
+        scheduleLayout()
+        noteWindow?.fitVisibleScreen()
     }
     func scheduleLayout() {
         guard !layoutPending else { return }
@@ -137,27 +220,54 @@ final class TransparentHostingView<Content: View>: NSHostingView<Content> {
         }
     }
     func layoutPanel() {
-        guard let button = statusItem.button, let statusWindow = button.window,
-              let screen = statusWindow.screen ?? NSScreen.main else { return }
+        let anchor = statusItemFrame
+        let screens = NSScreen.screens
+        let mouseScreen = screens.first { $0.frame.contains(NSEvent.mouseLocation) }
+        let anchorScreen = anchor.flatMap { rect in
+            screens.first { $0.frame.contains(NSPoint(x:rect.midX,y:rect.midY)) }
+        }
+        let note = noteWindow.flatMap { $0.holdsPositionForCalendar && $0.panel.isVisible ? $0.panel : nil }
+        guard let screen = note?.screen ?? anchorScreen ?? mouseScreen ?? panel.screen ?? NSScreen.main else { return }
         // Match native menus/text fields to SwiftUI, rather than the system's opposite theme.
         let desiredAppearance = state.preferences.theme == "system" ? nil : NSAppearance(named:state.preferences.theme == "dark" ? .darkAqua : .aqua)
         if panel.appearance?.name != desiredAppearance?.name { panel.appearance = desiredAppearance }
-        let anchor = statusWindow.convertToScreen(button.convert(button.bounds,to:nil))
         let visible = screen.visibleFrame
+        panelAnchor = anchor
         if state.availableHeight != visible.height { state.availableHeight = visible.height }
-        let placement = WorkspacePlacement(anchor:anchor,visibleFrame:visible,calendarHeight:state.calendarPanelHeight,settings:state.settingsPresented)
+        let placement = WorkspacePlacement(anchor:anchorScreen == screen ? anchor ?? .zero : .zero,
+                                           visibleFrame:visible,calendarHeight:state.calendarPanelHeight,
+                                           settings:state.settingsPresented,scale:screen.backingScaleFactor)
         if state.settingsOnLeft != placement.settingsOnLeft { state.settingsOnLeft = placement.settingsOnLeft }
         if state.settingsWidth != placement.settingsWidth { state.settingsWidth = placement.settingsWidth }
+        if state.calendarWidth != placement.calendarWidth { state.calendarWidth = placement.calendarWidth }
         if state.settingsDock != placement.dock { state.settingsDock = placement.dock }
         if state.calendarViewportHeight != placement.calendarHeight { state.calendarViewportHeight = placement.calendarHeight }
         if state.settingsViewportHeight != placement.settingsHeight { state.settingsViewportHeight = placement.settingsHeight }
-        if panel.frame != placement.frame { panel.setFrame(placement.frame,display:true) }
-        panel.invalidateShadow()
+        var frame = placement.frame
+        if let note, frame.intersects(note.frame) {
+            let leftRoom = note.frame.minX - visible.minX
+            let rightRoom = visible.maxX - note.frame.maxX
+            frame.origin.x = leftRoom >= rightRoom
+                ? max(visible.minX,note.frame.minX - frame.width - 10)
+                : min(visible.maxX - frame.width,note.frame.maxX + 10)
+        }
+        if panel.frame != frame {
+            panel.setFrame(frame,display:true)
+            panel.invalidateShadow()
+            noteWindow?.calendarFrameChanged(panel)
+        }
     }
     func showContextMenu() {
+        statusItem.menu = makeContextMenu()
+        statusItem.button?.performClick(nil)
+        statusItem.menu = nil
+    }
+    func makeContextMenu() -> NSMenu {
         let menu = NSMenu()
         menu.autoenablesItems = false
         add(menu,"打开日历",#selector(openCalendar))
+        add(menu,"打开今天的小记",#selector(openTodayNote))
+        menu.addItem(.separator())
         add(menu,"复制当前显示格式",#selector(copyCurrent))
         add(menu,"复制通用格式",#selector(copyStandard))
         menu.addItem(.separator())
@@ -167,26 +277,42 @@ final class TransparentHostingView<Content: View>: NSHostingView<Content> {
         updateItem.isEnabled = state.softwareUpdater.canCheck
         menu.addItem(updateItem)
         add(menu,"退出" + AppBrand.name,#selector(quit))
-        statusItem.menu = menu
-        statusItem.button?.performClick(nil)
-        statusItem.menu = nil
+        return menu
     }
     func add(_ menu:NSMenu,_ title:String,_ selector:Selector) { let item = NSMenuItem(title:title,action:selector,keyEquivalent:""); item.target = self; menu.addItem(item) }
     @objc func openCalendar() { showPopover() }
+    @objc func openTodayNote() {
+        if !panel.isVisible { layoutPanel() }
+        state.noteEditorDate = Date()
+    }
     @objc func openSettings() { showSettings() }
     @objc func checkSoftwareUpdates() { state.openSettings(tab:"updates"); state.softwareUpdater.check() }
     @objc func copyCurrent() { state.copy(state.preferences.menuTemplate) }
     @objc func copyStandard() { state.copy(state.preferences.copyTemplate) }
-    @objc func quit() { state.onNoteSave?(); NSApp.terminate(nil) }
+    @objc func quit() { state.activeNoteDraft?.save(); NSApp.terminate(nil) }
+    private var focusedNoteDraft: NoteDraft? {
+        guard let draft = state.activeNoteDraft, let window = draft.editorWindow,
+              window.isVisible, window === NSApp.keyWindow else { return nil }
+        return draft
+    }
     private var editingUndoManager: UndoManager? {
         if let text = NSApp.keyWindow?.firstResponder as? NSTextView { return text.undoManager }
-        return state.noteUndoManager ?? NSApp.keyWindow?.firstResponder?.undoManager
+        return focusedNoteDraft?.undo ?? NSApp.keyWindow?.firstResponder?.undoManager
     }
     @objc func editUndo(_ sender: Any?) { editingUndoManager?.undo() }
     @objc func editRedo(_ sender: Any?) { editingUndoManager?.redo() }
-    @objc func addNote(_ sender: Any?) { state.onNoteAdd?() }
-    @objc func findNote(_ sender: Any?) { state.onNoteFind?() }
-    @objc func saveNote(_ sender: Any?) { state.onNoteSave?() }
+    @objc func addNote(_ sender: Any?) { if focusedNoteDraft != nil { state.onNoteAdd?() } }
+    @objc func findNote(_ sender: Any?) { if focusedNoteDraft != nil { state.onNoteFind?() } }
+    @objc func saveNote(_ sender: Any?) { focusedNoteDraft?.save() }
+    func validateMenuItem(_ item: NSMenuItem) -> Bool {
+        switch item.action {
+        case #selector(editUndo(_:)): return editingUndoManager?.canUndo == true
+        case #selector(editRedo(_:)): return editingUndoManager?.canRedo == true
+        case #selector(addNote(_:)), #selector(saveNote(_:)): return focusedNoteDraft != nil && !state.notesReadOnly
+        case #selector(findNote(_:)): return focusedNoteDraft != nil
+        default: return true
+        }
+    }
 
     func installEditMenu() {
         let menu = NSMenu()
@@ -222,15 +348,15 @@ final class TransparentHostingView<Content: View>: NSHostingView<Content> {
             guard self.panel.isVisible, event.window === self.panel else { return event }
             if let responder = self.panel.firstResponder, responder is NSTextView { return event }
             if event.keyCode == 53 {
-                if self.state.settingsPresented { self.state.settingsPresented = false } else { self.hidePanel() }
+                if self.state.settingsPresented { self.state.settingsPresented = false } else { self.hidePanel(returnToSourceNote:true) }
                 return nil
             }
-            if self.state.settingsPresented { return event }
+            let modifiers = event.modifierFlags.intersection([.command,.control,.option,.shift])
+            if self.state.settingsPresented || !modifiers.isEmpty { return event }
             switch event.keyCode {
-            case 123: self.state.shift(-1); return nil
-            case 124: self.state.shift(1); return nil
-            case 53: self.hidePanel(); return nil
-            default: if event.charactersIgnoringModifiers?.lowercased() == "t", event.modifierFlags.intersection(.deviceIndependentFlagsMask).isEmpty { self.state.today(); return nil }
+            case 123: self.state.shift(-1,revealGrid:true); return nil
+            case 124: self.state.shift(1,revealGrid:true); return nil
+            default: if event.charactersIgnoringModifiers?.lowercased() == "t" { self.state.today(); return nil }
             }
             return event
         }
@@ -249,12 +375,15 @@ final class TransparentHostingView<Content: View>: NSHostingView<Content> {
         if status != noErr { state.message("快捷键已被占用，可点击菜单栏打开") }
     }
     func applicationWillTerminate(_ notification:Notification) {
-        state.onNoteSave?()
+        state.activeNoteDraft?.save()
         timer?.invalidate()
         if let hotKey { UnregisterEventHotKey(hotKey) }
         if let eventHandler { RemoveEventHandler(eventHandler) }
         if let keyMonitor { NSEvent.removeMonitor(keyMonitor) }
         if let globalClickMonitor { NSEvent.removeMonitor(globalClickMonitor) }
+        if let workspaceObserver { NSWorkspace.shared.notificationCenter.removeObserver(workspaceObserver) }
+        if let dateObserver { NotificationCenter.default.removeObserver(dateObserver) }
+        for observer in systemTimeObservers { NotificationCenter.default.removeObserver(observer) }
         stateSubscription?.cancel()
     }
 }

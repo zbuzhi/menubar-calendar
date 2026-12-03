@@ -4,7 +4,7 @@ import CalendarCore
 
 /// Local mouse tracking avoids pasteboard/drop negotiation and keeps one uninterrupted native drag session.
 struct NoteTabStrip: NSViewRepresentable {
-    let tags: [NoteTag]
+    var tags: [NoteTag]
     let selected: UUID?
     let accent: NSColor
     let mode: String
@@ -56,21 +56,22 @@ struct NoteTabStrip: NSViewRepresentable {
         func configure(_ value: NoteTabStrip,viewport: CGFloat) {
             configuration = value
             let values: [(UUID?,String,NSColor?)] = [(nil,"全部",nil)] + value.tags.map { ($0.id,$0.name,NoteColors.nativeColor($0.color)) }
-            let old = buttons; var next: [TabView] = []
+            var old = Dictionary(uniqueKeysWithValues:buttons.map { ($0.id,$0) })
+            var next: [TabView] = []
             let frames = NoteTabStrip.frames(tags:value.tags,selected:value.selected,width:max(1,viewport),wraps:value.wraps)
             for (index,item) in values.enumerated() {
                 let (id,name,color) = item
-                let button = old.first { $0.id == id } ?? TabView()
+                let button = old.removeValue(forKey:id) ?? TabView()
                 button.id = id; button.title = name; button.color = color; button.strip = self
                 button.selected = id == value.selected; button.accent = value.accent
-                button.toolTip = id == nil ? "全部小记" : "长按拖动排序 · 右键管理"
+                button.toolTip = id == nil ? "全部小记" : name + " · 长按拖动排序 · 右键管理"
                 button.setAccessibilityElement(true); button.setAccessibilityRole(.button); button.setAccessibilityLabel(name)
                 button.setAccessibilityValue(button.selected ? "已选中" : "未选中")
                 if button.superview == nil { addSubview(button) }
                 button.frame = frames[index]; button.needsDisplay = true
                 next.append(button)
             }
-            for button in old where !next.contains(where:{ $0 === button }) { button.removeFromSuperview() }
+            for button in old.values { button.removeFromSuperview() }
             buttons = next
             frame.size = NSSize(width:value.wraps ? viewport : max(viewport,frames.map(\.maxX).max() ?? 0),height:frames.map(\.maxY).max() ?? 32)
             hover.frame = bounds; hover.configure(frames:buttons.map(\.frame),color:value.accent,mode:value.mode)
@@ -79,8 +80,8 @@ struct NoteTabStrip: NSViewRepresentable {
             guard let target = buttons.filter({ $0.id != nil }).min(by:{ hypot($0.frame.midX - point.x,$0.frame.midY - point.y) < hypot($1.frame.midX - point.x,$1.frame.midY - point.y) }),
                   let targetID = target.id, id != targetID else { return }
             if var value = configuration, let source = value.tags.firstIndex(where:{ $0.id == id }), let destination = value.tags.firstIndex(where:{ $0.id == targetID }) {
-                var tags = value.tags; let tag = tags.remove(at:source); tags.insert(tag,at:destination)
-                value = NoteTabStrip(tags:tags,selected:value.selected,accent:value.accent,mode:value.mode,select:value.select,move:value.move,context:value.context)
+                let tag = value.tags.remove(at:source)
+                value.tags.insert(tag,at:destination)
                 configure(value,viewport:enclosingScrollView?.contentSize.width ?? bounds.width)
                 value.move(id,targetID)
             }
@@ -102,6 +103,12 @@ struct NoteTabStrip: NSViewRepresentable {
                 let left: CGFloat = color == nil ? 12 : 22
                 (title as NSString).draw(in:NSRect(x:left,y:(bounds.height - size.height)/2,width:max(0,bounds.width - left - 8),height:size.height),
                                         withAttributes:[.font:font,.paragraphStyle:style,.foregroundColor:selected ? accent : NSColor.secondaryLabelColor])
+                if window?.firstResponder === self {
+                    NSColor.keyboardFocusIndicatorColor.setStroke()
+                    let ring = NSBezierPath(roundedRect:bounds.insetBy(dx:1.5,dy:1.5),xRadius:14,yRadius:14)
+                    ring.lineWidth = 1.5
+                    ring.stroke()
+                }
             }
             override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
             override func mouseDown(with event: NSEvent) {
@@ -119,6 +126,17 @@ struct NoteTabStrip: NSViewRepresentable {
                 if dragging { NSCursor.pop() }
             }
             override var acceptsFirstResponder: Bool { true }
+            override func becomeFirstResponder() -> Bool {
+                guard super.becomeFirstResponder() else { return false }
+                scrollToVisible(bounds)
+                needsDisplay = true
+                return true
+            }
+            override func resignFirstResponder() -> Bool {
+                guard super.resignFirstResponder() else { return false }
+                needsDisplay = true
+                return true
+            }
             override func accessibilityPerformPress() -> Bool { strip?.configuration?.select(id); return true }
             override func keyDown(with event: NSEvent) {
                 if event.keyCode == 36 || event.keyCode == 49 { strip?.configuration?.select(id) } else { super.keyDown(with:event) }

@@ -29,12 +29,13 @@ import CalendarCore
     private static func groups(_ document: NoteDocument) -> [(String,[NoteEntry])] {
         var result: [(String,[NoteEntry])] = []
         let ids = Set(document.tags.map(\.id))
-        let entries = document.entries.filter { !$0.text.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty }
-        let untagged = entries.filter { $0.tagIDs.first(where:{ ids.contains($0) }) == nil }
-        if !untagged.isEmpty { result.append(("未归类",untagged)) }
+        var grouped: [UUID?:[NoteEntry]] = [:]
+        for entry in document.entries where !entry.text.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty {
+            grouped[entry.tagIDs.first(where:ids.contains),default:[]].append(entry)
+        }
+        if let untagged = grouped[nil] { result.append(("未归类",untagged)) }
         for tag in document.tags {
-            let notes = entries.filter { $0.tagIDs.first(where:{ ids.contains($0) }) == tag.id }
-            if !notes.isEmpty { result.append((tag.name,notes)) }
+            if let notes = grouped[tag.id] { result.append((tag.name,notes)) }
         }
         return result
     }
@@ -46,14 +47,21 @@ import CalendarCore
         return parts.joined(separator:" · ")
     }
     static func markdown(_ document: NoteDocument,title: String) -> String {
-        var result = "# \(title)\n\n"
+        var result = "# \(markdownHeading(title))\n\n"
         for (name,entries) in groups(document) {
-            result += "## \(name)\n\n"
+            result += "## \(markdownHeading(name))\n\n"
             for entry in entries {
-                result += "### \(metadata(entry,document:document))\n\n\(entry.text)\n\n---\n\n"
+                result += "### \(markdownHeading(metadata(entry,document:document)))\n\n\(entry.text)\n\n---\n\n"
             }
         }
         return result
+    }
+    private static func markdownHeading(_ text: String) -> String {
+        let punctuation = Set("\\`*_{}[]()<>#|&~")
+        return text.split(whereSeparator:\.isNewline).joined(separator:" ").reduce(into:"") { output, character in
+            if punctuation.contains(character) { output.append("\\") }
+            output.append(character)
+        }
     }
     static func pdf(_ document: NoteDocument,title: String) throws -> Data {
         let content = NSMutableAttributedString(string:"")

@@ -60,9 +60,11 @@ import CalendarCore
             Job(name:"note-deleted",theme:"light",material:"solid",tab:"",note:true,noteWidth:380,deletionNotice:true),
             Job(name:"note-deleted-dark",theme:"dark",material:"solid",tab:"",note:true,deletionNotice:true),
             Job(name:"note-move-date",theme:"light",material:"solid",tab:"",note:true,moveOptions:true),
+            Job(name:"note-move-japanese",theme:"light",material:"solid",tab:"",note:true,moveOptions:true),
             Job(name:"note-search",theme:"light",material:"solid",tab:"",note:true,searchQuery:"项目",searchAllDates:true),
             Job(name:"note-search-dark",theme:"dark",material:"solid",tab:"",note:true,searchQuery:"项目",searchAllDates:true),
             Job(name:"note-search-narrow",theme:"light",material:"solid",tab:"",note:true,searchQuery:"项目",searchAllDates:true,noteWidth:380),
+            Job(name:"note-short-search-batch",theme:"dark",material:"solid",tab:"",note:true,pinnedNote:true,searchQuery:"项目",searchAllDates:true,completion:.incomplete,noteWidth:380),
             Job(name:"note-incomplete",theme:"light",material:"solid",tab:"",note:true,searchQuery:"",completion:.incomplete),
             Job(name:"note-search-empty",theme:"light",material:"solid",tab:"",note:true,searchQuery:"没有匹配"),
             Job(name:"note-week",theme:"light",material:"solid",tab:"",note:true,weekNote:true),
@@ -72,6 +74,7 @@ import CalendarCore
             Job(name:"note-tags",theme:"light",material:"solid",tab:"",note:true,expandedTags:true),
             Job(name:"note-hover",theme:"light",material:"solid",tab:"",note:true,hoverNote:true),
             Job(name:"note-export-options",theme:"light",material:"solid",tab:"",note:true,exportOptions:true),
+            Job(name:"note-export-buddhist",theme:"light",material:"solid",tab:"",note:true,exportOptions:true),
             Job(name:"note-simple",theme:"light",material:"solid",tab:"",note:true,simpleNote:true),
             Job(name:"note-writing",theme:"light",material:"solid",tab:"",note:true,editingNote:true),
             Job(name:"note-editor-dark",theme:"dark",material:"solid",tab:"",note:true),
@@ -85,6 +88,15 @@ import CalendarCore
             Job(name:"calendar-light",theme:"light",material:"solid",tab:"",calendar:true),
             Job(name:"calendar-bold",theme:"light",material:"solid",tab:"",calendar:true,bold:true),
             Job(name:"calendar-dark",theme:"dark",material:"solid",tab:"",calendar:true),
+            Job(name:"calendar-long-clock",theme:"light",material:"solid",tab:"",calendar:true),
+            Job(name:"calendar-adjacent-selection",theme:"dark",material:"solid",tab:"",calendar:true),
+            Job(name:"calendar-compact-labels",theme:"light",material:"solid",tab:"",calendar:true),
+            Job(name:"calendar-annual",theme:"light",material:"solid",tab:"",calendar:true),
+            Job(name:"calendar-annual-sunday",theme:"light",material:"solid",tab:"",calendar:true),
+            Job(name:"calendar-high-contrast",theme:"system",material:"solid",tab:"",calendar:true),
+            Job(name:"calendar-holiday-glass-light",theme:"light",material:"glass",tab:"",calendar:true),
+            Job(name:"calendar-holiday-glass-dark",theme:"dark",material:"glass",tab:"",calendar:true),
+            Job(name:"workspace-very-narrow",theme:"dark",material:"solid",tab:"",workspace:true,below:true),
             Job(name:"calendar-full-details",theme:"light",material:"solid",tab:"",calendar:true,fullDetails:true),
             Job(name:"date-details-default",theme:"light",material:"solid",tab:"",details:true),
             Job(name:"date-details-full",theme:"light",material:"solid",tab:"",details:true,fullDetails:true),
@@ -126,21 +138,41 @@ import CalendarCore
             state.preferences.showDayProgress = job.fullDetails
             state.preferences.lunarProgress = job.lunarDetails
             state.preferences.showCapsule = !job.weekOnly
+            state.preferences.clockTemplate = job.name == "calendar-long-clock"
+                ? String(repeating:"{yyyy}年{M}月{d}日 {lunar} {HH}:{mm}:{ss} · ",count:5) : Preferences().clockTemplate
+            state.preferences.lunar = job.name != "calendar-compact-labels"
+            state.preferences.mondayFirst = job.name != "calendar-annual-sunday"
+            state.annual = job.name.hasPrefix("calendar-annual")
             if job.calendar || job.details {
-                state.selected = state.engine.date(2026,11,11)
-                state.month = state.selected
+                state.selected = job.name.hasPrefix("calendar-holiday-glass")
+                    ? state.engine.date(2026,10,2) : state.engine.date(2026,11,11)
+                state.month = job.name == "calendar-adjacent-selection" ? state.engine.date(2026,12,1) : state.selected
             }
             state.settingsPresented = job.workspace; state.settingsOnLeft = false; state.settingsWidth = 620
             state.settingsDock = job.below ? .below : .right
             state.calendarViewportHeight = job.below ? 380 : nil
             state.settingsViewportHeight = job.below ? 340 : nil
+            state.calendarWidth = CalendarMetrics.panelWidth
+            if job.name == "workspace-very-narrow" {
+                let placement = WorkspacePlacement(anchor:CGRect(x:315,y:810,width:60,height:24),
+                                                   visibleFrame:CGRect(x:0,y:0,width:390,height:805),
+                                                   calendarHeight:state.calendarPanelHeight,settings:true)
+                state.calendarWidth = placement.calendarWidth
+                state.settingsWidth = placement.settingsWidth
+                state.calendarViewportHeight = placement.calendarHeight
+                state.settingsViewportHeight = placement.settingsHeight
+            }
             window.appearance = NSAppearance(named:job.theme == "dark" ? .darkAqua : .aqua)
+            if job.name == "calendar-high-contrast" {
+                window.appearance = NSAppearance(named:.accessibilityHighContrastDarkAqua)
+            }
             let content: AnyView
             let size: NSSize
             if job.note {
                 state.noteSimpleDisplay = job.simpleNote
                 state.notePinned = job.pinnedNote
-                let noteDate = job.crossYear ? state.engine.date(2026,12,31) : Date()
+                let noteDate = job.name == "note-move-japanese" ? state.engine.date(1899,12,31)
+                    : job.crossYear ? state.engine.date(2026,12,31) : Date()
                 let noteKey = state.engine.key(noteDate)
                 var notes = NoteDocument()
                 notes.entries = [
@@ -163,23 +195,32 @@ import CalendarCore
                 }
                 state.saveNotes(notes)
                 if job.moveOptions {
-                    content = AnyView(NoteMoveDatePicker(count:2,initialDate:noteDate,cancel:{},apply:{ _ in }).environmentObject(state).frame(maxWidth:.infinity,maxHeight:.infinity).background(SettingsPalette(.light).backing))
+                    let picker = NoteMoveDatePicker(count:2,initialDate:noteDate,cancel:{},apply:{ _ in })
+                        .environmentObject(state).frame(maxWidth:.infinity,maxHeight:.infinity).background(SettingsPalette(.light).backing)
+                    content = job.name == "note-move-japanese"
+                        ? AnyView(picker.environment(\.locale,Locale(identifier:"ja_JP@calendar=japanese"))) : AnyView(picker)
                     size = NSSize(width:340,height:210)
                 } else if job.rangeOptions {
                     content = AnyView(NoteRangePicker(scope:.month,anchor:noteDate,start:noteDate,end:noteDate,apply:{ _,_,_,_ in }).environmentObject(state).frame(maxWidth:.infinity,maxHeight:.infinity).background(SettingsPalette(.light).backing))
                     size = NSSize(width:362,height:200)
                 } else if job.exportOptions {
-                    content = AnyView(NoteExportOptions(document:notes,date:noteDate,allDates:false,tagID:nil,format:.pdf,onExport:{ _,_,_ in }).frame(maxWidth:.infinity,maxHeight:.infinity).background(SettingsPalette(job.theme == "dark" ? .dark : .light).backing).environmentObject(state))
+                    let options = NoteExportOptions(document:notes,date:noteDate,allDates:false,tagID:nil,format:.pdf,onExport:{ _,_,_ in })
+                        .frame(maxWidth:.infinity,maxHeight:.infinity).background(SettingsPalette(job.theme == "dark" ? .dark : .light).backing).environmentObject(state)
+                    content = job.name == "note-export-buddhist"
+                        ? AnyView(options.environment(\.locale,Locale(identifier:"th_TH@calendar=buddhist"))) : AnyView(options)
                     size = NSSize(width:410,height:430)
                 } else {
-                    if let width = job.noteWidth { state.setNoteEditorSize(NSSize(width:width,height:AppState.defaultNoteEditorSize.height)) }
+                    let compactBatch = job.name == "note-short-search-batch"
+                    if let width = job.noteWidth {
+                        state.setNoteEditorSize(NSSize(width:width,height:compactBatch ? 300 : AppState.defaultNoteEditorSize.height))
+                    }
                     else { state.setNoteEditorSize(AppState.defaultNoteEditorSize) }
-                    content = AnyView(NoteEditor(date:noteDate,initialEditingID:job.editingNote ? notes.entries.first?.id : nil,initiallyExpandedTags:job.expandedTags,initiallyExpandedTools:job.toolsOptions,initialScope:job.weekNote ? .week : .day,initialSearch:job.searchQuery,initiallySearchAllDates:job.searchAllDates,initialCompletion:job.completion,initiallyHoveredDate:job.hoveredDate,initialNotice:initialNotice).environmentObject(state))
+                    content = AnyView(NoteEditor(date:noteDate,initialEditingID:job.editingNote ? notes.entries.first?.id : nil,initiallyExpandedTags:job.expandedTags,initiallyExpandedTools:job.toolsOptions,initialScope:job.weekNote ? .week : .day,initialSearch:job.searchQuery,initiallySearchAllDates:job.searchAllDates,initiallyBatchMode:compactBatch,initialCompletion:job.completion,initiallyHoveredDate:job.hoveredDate,initialNotice:initialNotice).environmentObject(state))
                     size = state.noteEditorSize
                 }
             } else if job.workspace {
                 content = AnyView(WorkspaceView().environmentObject(state))
-                size = NSSize(width:job.below ? 620 : 1041,height:state.workspaceHeight)
+                size = NSSize(width:job.below ? state.settingsWidth : state.calendarWidth + state.settingsWidth + 1,height:state.workspaceHeight)
             } else if job.details {
                 content = AnyView(CalendarDateDetails().padding(16).frame(width:420,alignment:.topLeading)
                     .frame(maxHeight:.infinity,alignment:.top).background(PanelBackground())

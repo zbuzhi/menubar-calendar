@@ -12,7 +12,7 @@ SwiftUI + AppKit 原生实现。支持 macOS 13 及以上；macOS 26 及以上�
 
 ```sh
 ./scripts/build-app.sh
-open dist/不知时日历.app
+open .build/local-app.noindex/不知时日历.app
 ```
 
 第一次运行后，在顶部菜单栏点击日期。也可按 **Control + Option + Space** 展开或收起。应用不出现在 Dock 中，右键菜单栏入口可以复制时间、打开设置或退出。

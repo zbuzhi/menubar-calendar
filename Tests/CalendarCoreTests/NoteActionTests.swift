@@ -52,6 +52,31 @@ func checkNoteActions() {
     let emptyTagged = NoteEntry(date:"2026-10-27",text:" \n ",tagIDs:[tag.id])
     XCTAssertNil(NoteDocument(tags:[tag],entries:[emptyTagged]).continuation(after:emptyTagged.id))
     XCTAssertNil(document.continuation(after:UUID()))
+    let oldDate = engine.date(1899,12,31,hour:0)
+    XCTAssertTrue(!engine.supportedDates.contains(oldDate))
+    XCTAssertEqual(document.reschedule([second.id],to:oldDate,engine:engine,now:changed),1)
+    XCTAssertEqual(document.exportEntries(from:"1899-12-31",through:"1899-12-31",tagIDs:[],includeUntagged:true).map(\.id),[second.id])
+    XCTAssertEqual(NoteDateRange(scope:.day,anchor:oldDate,from:oldDate,through:oldDate,engine:engine).insertionDate(anchor:oldDate,now:now,engine:engine),oldDate)
+
+    let yearEnd = NoteEntry(date:"2026-12-31",text:"跨年",tagIDs:[tag.id],isCompleted:true,dueMinutes:510,now:now)
+    let leapEve = NoteEntry(date:"2028-02-28",text:"闰月",now:now)
+    let historicEve = NoteEntry(date:"1899-12-31",text:"历史",now:now)
+    var schedule = NoteDocument(tags:[tag],entries:[yearEnd,leapEve,historicEve,third])
+    let selected: Set<UUID> = [yearEnd.id,leapEve.id,historicEve.id]
+    XCTAssertEqual(schedule.postponeOneDay(selected,engine:engine,now:changed),3)
+    var expectedYear = yearEnd, expectedLeap = leapEve, expectedHistoric = historicEve
+    expectedYear.date = "2027-01-01"; expectedYear.updatedAt = changed
+    expectedLeap.date = "2028-02-29"; expectedLeap.updatedAt = changed
+    expectedHistoric.date = "1900-01-01"; expectedHistoric.updatedAt = changed
+    XCTAssertEqual(schedule.entries,[expectedYear,expectedLeap,expectedHistoric,third])
+    XCTAssertEqual(schedule.postponeOneDay([leapEve.id],engine:engine,now:changed),1)
+    XCTAssertEqual(schedule.entries[1].date,"2028-03-01")
+    for invalid in ["2027-02-29","9999-12-31","无日期"] {
+        schedule.entries[1].date = invalid
+        let previous = schedule
+        XCTAssertNil(schedule.postponeOneDay(selected,engine:engine,now:changed))
+        XCTAssertEqual(schedule,previous)
+    }
 
     let day = NoteDateRange(scope:.day,anchor:now,from:now,through:now,engine:engine)
     XCTAssertEqual(day.title(scope:.day,anchor:now,now:now,engine:engine),"10月27日")

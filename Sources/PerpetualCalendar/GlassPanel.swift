@@ -14,22 +14,30 @@ struct PanelBackground: View {
     @EnvironmentObject var state: AppState
     @Environment(\.colorScheme) var scheme
     @Environment(\.accessibilityReduceTransparency) var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var contrast
+    private var opaqueBackground: Bool { state.preferences.material == "solid" || reduceTransparency || contrast == .increased }
+    private var usesLiquidGlass: Bool {
+        if #available(macOS 26.0, *) { return state.preferences.material == "glass" }
+        return false
+    }
     var body: some View {
         ZStack {
-            if state.preferences.material == "solid" || reduceTransparency {
+            if opaqueBackground {
                 Color(white:scheme == .dark ? 0.075 : 0.98)
-            } else if state.preferences.material == "glass" {
+            } else if usesLiquidGlass {
                 nativeGlass
             } else { VisualMaterial() }
-            if state.preferences.material != "solid" && !reduceTransparency {
-                (scheme == .dark ? Color.black : Color.white).opacity(state.preferences.material == "glass" ? pow(state.preferences.backing,1.8) * 0.78 : state.preferences.backing * 0.85)
+            if !opaqueBackground {
+                (scheme == .dark ? Color.black : Color.white).opacity(usesLiquidGlass ? pow(state.preferences.backing,1.8) * 0.78 : state.preferences.backing * 0.85)
             }
         }
         .clipShape(RoundedRectangle(cornerRadius:22,style:.continuous))
         // Native Liquid Glass already draws its optical rim. Do not add another border.
         .overlay {
-            if state.preferences.material != "glass" || reduceTransparency {
-                RoundedRectangle(cornerRadius:22).strokeBorder(.white.opacity(scheme == .dark ? 0.12 : 0.45),lineWidth:0.6)
+            if !usesLiquidGlass || opaqueBackground {
+                RoundedRectangle(cornerRadius:22)
+                    .strokeBorder(contrast == .increased ? Color.primary.opacity(0.6) : Color.white.opacity(scheme == .dark ? 0.12 : 0.45),
+                                  lineWidth:contrast == .increased ? 1 : 0.6)
             }
         }
     }
@@ -38,7 +46,7 @@ struct PanelBackground: View {
             let glass: Glass = state.preferences.glassStyle == "regular" ? .regular : .clear
             let strength = min(1,max(0,state.preferences.glassTint ?? 0))
             Color.clear.glassEffect(glass.tint(strength > 0 ? state.selectionColor.opacity(strength * 0.18) : nil), in:RoundedRectangle(cornerRadius:22))
-        } else { VisualMaterial() }
+        }
     }
 }
 struct Surface: ViewModifier {

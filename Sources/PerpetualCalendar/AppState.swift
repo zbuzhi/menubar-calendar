@@ -6,7 +6,12 @@ import ServiceManagement
     @Published var preferences: Preferences { didSet { savePreferences() } }
     @Published var selected = Date()
     @Published var month = Date() { didSet { if holidayUpdatesEnabled { refreshHolidays() } } }
+    @Published private(set) var currentDay = Date()
+    @Published var clockStart = Date()
     @Published var annual = false
+    @Published var calendarVisible = true
+    @Published var calendarSession = UUID()
+    @Published private(set) var calendarNavigationRequest = UUID()
     @Published var settingsPresented = false
     @Published var settingsTab = "appearance"
     @Published var formatTarget = "menu"
@@ -15,17 +20,23 @@ import ServiceManagement
     @Published var calendarViewportHeight: CGFloat?
     @Published var settingsViewportHeight: CGFloat?
     @Published var noteEditorDate: Date? { didSet { onNotePresentationChange?() } }
+    @Published private(set) var displayedNoteDay: String?
     static let defaultNoteEditorSize = NSSize(width:470,height:570)
     @Published private(set) var noteEditorSize = AppState.defaultNoteEditorSize
     @Published var noteSimpleDisplay = false { didSet { defaults.set(noteSimpleDisplay,forKey:"notes.simpleDisplay") } }
     @Published var notePinned = false { didSet { defaults.set(notePinned,forKey:"notes.pinned"); onNotePinChange?() } }
     private(set) var noteWindowOrigin: NSPoint?
     @Published var settingsWidth: CGFloat = 620
+    @Published var calendarWidth: CGFloat = CalendarMetrics.panelWidth
     @Published var availableHeight: CGFloat = 900
     @Published var pinned = false
     @Published var comparison = false
+    @Published private(set) var comparisonRequest = UUID()
     @Published var comparisonDate = Date()
-    @Published private(set) var noteDocument: NoteDocument
+    @Published private(set) var noteDocument: NoteDocument {
+        didSet { noteDates = Self.nonemptyNoteDates(noteDocument) }
+    }
+    private var noteDates: Set<String> = []
     private(set) var notesReadOnly = false
     private var notesSourceKey = "notes.v3"
     @Published var toast: String?
@@ -45,16 +56,18 @@ import ServiceManagement
     var onNoteClose: (() -> Void)?
     var onNoteAdd: (() -> Void)?
     var onNoteFind: (() -> Void)?
-    var onNoteSave: (() -> Void)?
-    weak var noteUndoManager: UndoManager?
+    weak var activeNoteDraft: NoteDraft?
     var onSettings: (() -> Void)?
     var onShowSettings: (() -> Void)?
+    var onShowCalendarFromNote: (() -> Void)?
     var onPreferencesChange: (() -> Void)?
     var onPin: (() -> Void)?
     private var clearToast: Task<Void,Never>?
     private let defaults: UserDefaults
-    init(defaults: UserDefaults = .standard) {
+    private let pasteboard: NSPasteboard
+    init(defaults: UserDefaults = .standard,pasteboard: NSPasteboard = .general) {
         self.defaults = defaults
+        self.pasteboard = pasteboard
         var loaded = defaults.data(forKey:"preferences.v1").flatMap { try? JSONDecoder().decode(Preferences.self,from:$0) } ?? Preferences()
         loaded.iconSize = CalendarMetrics.iconSize(loaded.iconSize)
         preferences = loaded
@@ -78,12 +91,19 @@ import ServiceManagement
             noteDocument = NoteDocument.migrate(defaults.dictionary(forKey:"notes.v1") as? [String:String] ?? [:])
             if let data = try? noteDocument.encoded() { defaults.set(data,forKey:"notes.v3") }
         }
+        noteDates = Self.nonemptyNoteDates(noteDocument)
     }
     func setNoteWindowOrigin(_ origin: NSPoint) {
         noteWindowOrigin = origin; defaults.set([origin.x,origin.y],forKey:"notes.windowOrigin")
     }
     func toggleNoteEditor(_ date: Date) {
-        noteEditorDate = noteEditorDate.map { engine.key($0) == engine.key(date) } == true ? nil : date
+        noteEditorDate = isShowingNote(on:date) ? nil : date
+    }
+    func isShowingNote(on date: Date) -> Bool {
+        noteEditorDate != nil && displayedNoteDay == engine.key(date)
+    }
+    func updateDisplayedNoteDay(_ day: String?) {
+        if displayedNoteDay != day { displayedNoteDay = day }
     }
     func setNoteEditorSize(_ size: NSSize) {
         let clamped = NSSize(width:min(1600,max(380,size.width)),height:min(1600,max(300,size.height)))
@@ -100,13 +120,18 @@ import ServiceManagement
         let p = preferences
         if annual { return min(screen - 65, comparison ? 760 : 650) }
         let dates = engine.monthDays(month,mondayFirst:p.mondayFirst)
-        var gridHeight = 24.0
-        for row in 0..<(dates.count/7) {
-            let week = dates[(row*7)..<(row*7+7)]
-            let icons = p.zodiac != "hidden" || (p.termIcons && week.contains { SolarTerms.on($0,engine:engine) != nil })
-            gridHeight += p.compact ? (icons ? 62 : p.lunar ? 47 : 36) : (icons ? 74 : 58)
+        let gridHeight = stride(from:0,to:dates.count,by:7).reduce(CalendarMetrics.weekdayHeight) { height,start in
+            height + weekLayout(dates[start..<start+7]).height + CalendarMetrics.weekSpacing
         }
-        return min(screen - 65, 116 + gridHeight + calendarDateDetailsHeight + (comparison ? 160 : 0))
+        let chromeHeight = p.clock ? (p.traditional == "hidden" ? 129.0 : 140.0) : 116.0
+        return min(screen - 65, chromeHeight + gridHeight + calendarDateDetailsHeight + (comparison ? 160 : 0))
+    }
+    func weekLayout(_ dates: ArraySlice<Date>) -> (icons: Bool, secondaryLabels: Bool, height: CGFloat) {
+        let p = preferences
+        let hasTerm = dates.contains { SolarTerms.on($0,engine:engine) != nil }
+        let icons = p.zodiac != "hidden" || (p.termIcons && hasTerm)
+        let secondaryLabels = p.lunar || hasTerm || (p.festivals && dates.contains { engine.festival($0) != nil })
+        return (icons,secondaryLabels,CalendarMetrics.dayCellHeight(compact:p.compact,icons:icons,secondaryLabels:secondaryLabels))
     }
     var calendarDateDetailsHeight: CGFloat {
         let p = preferences
@@ -137,13 +162,20 @@ import ServiceManagement
         return color(ThemeColors.ink(accentName,dark:dark))
     }
     var selectionColor: Color { color(ThemeColors.selection(accentName)) }
+    func calendarInk(_ name: String,scheme: ColorScheme) -> Color { color(ThemeColors.ink(name,dark:scheme == .dark)) }
     private func color(_ rgb: CalendarCore.RGBColor) -> Color { Color(.sRGB,red:rgb.red,green:rgb.green,blue:rgb.blue,opacity:1) }
     var colorScheme: ColorScheme? { preferences.theme == "system" ? nil : preferences.theme == "dark" ? .dark : .light }
-    func hasNotes(on date: String) -> Bool { noteDocument.entries.contains { $0.date == date && !$0.text.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty } }
+    private static func nonemptyNoteDates(_ document: NoteDocument) -> Set<String> {
+        Set(document.entries.lazy.filter { !$0.text.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty }.map(\.date))
+    }
+    func hasNotes(on date: String) -> Bool { noteDates.contains(date) }
     var note: String {
         let entries = noteDocument.entries(date:engine.key(selected)).filter { !$0.text.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty }
         guard !entries.isEmpty else { return "" }
-        return "\(entries.filter(\.isCompleted).count)/\(entries.count) 已完成 · " + entries.map(\.text).joined(separator:" · ")
+        let snippets = entries.prefix(3).map { entry in
+            String(entry.text.prefix(240)).split(whereSeparator:\.isWhitespace).joined(separator:" ")
+        }
+        return "\(entries.filter(\.isCompleted).count)/\(entries.count) 已完成 · " + snippets.joined(separator:" · ")
     }
     @discardableResult func saveNotes(_ document: NoteDocument) -> Bool {
         guard !notesReadOnly else { message("小记数据版本较新或已损坏，已保留原始数据，请先导出备份"); return false }
@@ -169,19 +201,62 @@ import ServiceManagement
         if let data = try? JSONEncoder().encode(preferences) { defaults.set(data,forKey:"preferences.v1") }
         onPreferencesChange?()
     }
-    func select(_ date: Date) { guard (1901...2100).contains(engine.calendar.component(.year,from:date)) else { message("支持查询 1901—2100 年"); return }; selected = date; if !engine.calendar.isDate(date,equalTo:month,toGranularity:.month) { month = date } }
-    func today() { let now = Date(); selected = now; month = now; annual = false }
-    func shift(_ amount: Int) {
+    func select(_ date: Date) {
+        guard CalendarEngine.supportedYears.contains(engine.calendar.component(.year,from:date)) else {
+            message("支持查询 1901—2100 年")
+            return
+        }
+        selected = date
+        if !engine.calendar.isDate(date,equalTo:month,toGranularity:.month) { month = date }
+    }
+    func today() { jump(to:Date()) }
+    func jump(to date: Date) {
+        guard engine.supportedDates.contains(date) else {
+            message("支持查询 1901—2100 年")
+            return
+        }
+        select(date)
+        annual = false
+        calendarNavigationRequest = UUID()
+    }
+    func updateCurrentDay(_ now: Date) {
+        let calendar = engine.calendar
+        guard !calendar.isDate(now,inSameDayAs:currentDay) else { return }
+        let followedToday = calendar.isDate(selected,inSameDayAs:currentDay)
+        let showedToday = !annual && calendar.isDate(month,equalTo:currentDay,toGranularity:.month)
+        currentDay = now
+        if followedToday { selected = now }
+        if followedToday && showedToday && !calendar.isDate(month,equalTo:now,toGranularity:.month) { month = now }
+    }
+    func shiftedPage(_ amount: Int) -> Date? {
         let component: Calendar.Component = annual ? .year : .month
-        let target = engine.calendar.date(byAdding:component,value:amount,to:month)!
-        let y = engine.calendar.component(.year,from:target)
-        if (1901...2100).contains(y) { month = target }
+        guard let start = engine.calendar.dateInterval(of:.month,for:month)?.start,
+              let target = engine.calendar.date(byAdding:component,value:amount,to:start),
+              CalendarEngine.supportedYears.contains(engine.calendar.component(.year,from:target)) else { return nil }
+        return target
+    }
+    func shift(_ amount: Int, revealGrid: Bool = false) {
+        guard let target = shiftedPage(amount) else { return }
+        month = target
+        if revealGrid { calendarNavigationRequest = UUID() }
+    }
+    func showComparison(from date: Date? = nil) {
+        if let date {
+            select(date)
+            comparisonDate = currentDay
+        }
+        comparison = true
+        comparisonRequest = UUID()
     }
     func render(_ template: String, at date: Date) -> String { DateFormats.render(template,date:date,engine:engine,iso:preferences.isoWeek) }
     func copy(_ template: String, date: Date = Date()) {
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(render(template,at:date),forType:.string)
-        message("已复制")
+        copyText(render(template,at:date))
+    }
+    @discardableResult func copyText(_ text: String) -> Bool {
+        pasteboard.clearContents()
+        let copied = pasteboard.setString(text,forType:.string)
+        message(copied ? "已复制" : "复制失败")
+        return copied
     }
     func message(_ text: String) {
         clearToast?.cancel(); toast = text
@@ -189,6 +264,7 @@ import ServiceManagement
     }
     var loginEnabled: Bool { SMAppService.mainApp.status == .enabled }
     func setLogin(_ enabled: Bool) {
+        loginError = nil
         do {
             if enabled { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() }
             if SMAppService.mainApp.status == .requiresApproval {
@@ -206,6 +282,7 @@ import ServiceManagement
         holidayUpdatingAll = force
         holidayUpdating = true
         let year = selectedYear
+        holidayStatus = force ? "正在检查全部已发布年份…" : "正在检查 \(year) 年的调休数据…"
         Task {
             defer {
                 if holidayRefreshID == refreshID { holidayUpdating = false; holidayUpdatingAll = false }

@@ -17,10 +17,14 @@ public struct HolidayCalendar {
     }
     public func status(_ date: Date, engine: CalendarEngine) -> Holiday? { entries[engine.key(date)] }
     public func nextBreak(after date: Date, engine: CalendarEngine) -> (date: Date, name: String)? {
-        let day = engine.calendar.startOfDay(for:date)
-        for n in 0..<370 {
-            let candidate = engine.addingDays(n,to:day)
-            if let h = status(candidate,engine:engine), h.status == .rest { return (candidate,h.name) }
+        let start = engine.calendar.startOfDay(for:date)
+        let end = engine.addingDays(369,to:start)
+        let formatter = engine.formatter("yyyy-MM-dd")
+        let firstKey = formatter.string(from:start), lastKey = formatter.string(from:end)
+        let restDays = entries.filter { firstKey <= $0.key && $0.key <= lastKey && $0.value.status == .rest }
+        for (key, holiday) in restDays.sorted(by: { $0.key < $1.key }) {
+            guard let day = formatter.date(from:key), formatter.string(from:day) == key else { continue }
+            return (day,holiday.name)
         }
         return nil
     }
@@ -30,11 +34,12 @@ public struct HolidayCalendar {
         // Interval is (start, end]; do not pretend weekends equal holidays in uncovered years.
         guard count <= 36600 else { return nil }
         if count == 0 { return 0 }
+        let formatter = engine.formatter("yyyy-MM-dd")
         var total = 0
         for n in 1...count {
             let date = engine.addingDays(n,to:lo)
             guard coveredYears.contains(engine.calendar.component(.year,from:date)) else { return nil }
-            if let holiday = status(date,engine:engine) { if holiday.status == .work { total += 1 } }
+            if let holiday = entries[formatter.string(from:date)] { if holiday.status == .work { total += 1 } }
             else if !engine.calendar.isDateInWeekend(date) { total += 1 }
         }
         return total

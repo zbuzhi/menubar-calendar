@@ -10,7 +10,7 @@ public enum NoteCompletionFilter: String, CaseIterable {
     }
 }
 
-public struct NoteQuery {
+public struct NoteQuery: Equatable {
     public var range: NoteDateRange
     public var tagID: UUID?
     public var text: String
@@ -21,13 +21,39 @@ public struct NoteQuery {
     public var terms: [String] { text.split(whereSeparator:\.isWhitespace).map(String.init) }
     public var hasContentFilters: Bool { !terms.isEmpty || completion != .all }
     public func entries(in document: NoteDocument,preserving editingID: UUID? = nil,preservingIDs: Set<UUID> = []) -> [NoteEntry] {
+        results(in:document,preserving:editingID,preservingIDs:preservingIDs).displayed
+    }
+    public func results(in document: NoteDocument,preserving editingID: UUID? = nil,preservingIDs: Set<UUID> = [])
+        -> (displayed: [NoteEntry], matchingIDs: Set<UUID>) {
         let words = terms
-        return document.displayEntries(tagID:tagID).filter { entry in
+        var matchingIDs: Set<UUID> = []
+        let displayed = document.entries(tagID:tagID).filter { entry in
             guard range.contains(entry.date) else { return false }
-            // Editing a search result must not remove its text view while the user is typing.
-            if entry.id == editingID { return true }
-            // Keep a just-toggled row briefly for feedback, while still honoring its search terms.
-            return (completion.matches(entry) || preservingIDs.contains(entry.id)) && words.allSatisfy { entry.text.localizedStandardContains($0) }
+            let matchesCompletion = completion.matches(entry)
+            guard matchesCompletion || entry.id == editingID || preservingIDs.contains(entry.id) else { return false }
+            let matchesText = containsTerms(words,in:entry)
+            if matchesCompletion && matchesText { matchingIDs.insert(entry.id); return true }
+            // A retained editor or completion animation is visible until it can safely leave the list.
+            return entry.id == editingID || (preservingIDs.contains(entry.id) && matchesText)
         }
+        return (NoteDocument.orderedForDisplay(displayed),matchingIDs)
+    }
+
+    /// The export sheet can expand its dates and tags. An explicit selection stays within the original query.
+    public func exportSource(in document: NoteDocument,selectedIDs: Set<UUID>? = nil) -> NoteDocument {
+        let words = terms
+        var source = document.cleaned()
+        source.entries.removeAll { entry in
+            if let selectedIDs {
+                guard selectedIDs.contains(entry.id), range.contains(entry.date),
+                      tagID.map(entry.tagIDs.contains) ?? true else { return true }
+            }
+            return !completion.matches(entry) || !containsTerms(words,in:entry)
+        }
+        return source
+    }
+
+    private func containsTerms(_ words: [String],in entry: NoteEntry) -> Bool {
+        words.allSatisfy { entry.text.localizedStandardContains($0) }
     }
 }

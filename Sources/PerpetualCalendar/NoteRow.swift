@@ -10,6 +10,7 @@ struct NoteRow: View {
     let isCollapsed: Bool
     let batchMode: Bool
     let isSelected: Bool
+    var canSelect = true
     let allDates: Bool
     var searchText = ""
     var showTags = false
@@ -25,6 +26,7 @@ struct NoteRow: View {
     @EnvironmentObject private var state: AppState
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reducedMotion
+    @FocusState private var foldFocused: Bool
     @LocalState<Bool> private var timeHovered = false
     @LocalState<CGFloat> private var editorHeight: CGFloat = 16
     @LocalState<Bool> private var hovering = false
@@ -37,6 +39,8 @@ struct NoteRow: View {
     @State private var exitAnchor: NoteEditAnchor?
     @State private var anchorGeneration = UUID()
     @State private var rowVisible = false
+    @State private var copyResult: String?
+    private var canCopyBody: Bool { isEditing || !entry.text.isEmpty }
     private var timeLabel: String? { entry.dueMinutes.map { String(format:"%02d:%02d",$0 / 60,$0 % 60) } }
     private var assignedTags: [NoteTag] { tags.filter { entry.tagIDs.contains($0.id) } }
     private var timeBinding: Binding<Date> {
@@ -92,6 +96,16 @@ struct NoteRow: View {
         .onAppear { rowVisible = true; collapseAvailability(canCollapse) }
         .onDisappear { rowVisible = false; anchorGeneration = UUID(); editAnchor = nil; exitAnchor = nil }
         .onChange(of:canCollapse) { collapseAvailability($0) }
+        .overlay(alignment:.topTrailing) {
+            if let result = copyResult {
+                Text(result).font(.caption).padding(.horizontal,8).padding(.vertical,3)
+                    .background(.regularMaterial,in:Capsule()).padding(5).allowsHitTesting(false)
+                    .task(id:result) {
+                        do { try await Task.sleep(nanoseconds:1_700_000_000) } catch { return }
+                        copyResult = nil
+                    }
+            }
+        }
         .popover(isPresented:$timePicker) { timePickerView }
         .popover(isPresented:$tagPicker) { tagPickerView }
     }
@@ -116,7 +130,9 @@ struct NoteRow: View {
     }
     private var foldButton: some View {
         Button(action:toggleCollapsed) { Image(systemName:isCollapsed ? "chevron.down" : "chevron.up").font(.system(size:9)).frame(width:18,height:10) }
-            .foregroundStyle(.secondary).opacity(hovering ? 0.65 : 0).allowsHitTesting(hovering)
+            .foregroundStyle(.secondary).opacity(foldFocused ? 1 : hovering ? 0.65 : 0)
+            .allowsHitTesting(hovering || foldFocused)
+            .focused($foldFocused)
             .accessibilityLabel(isCollapsed ? "展开正文" : "折叠正文")
     }
     private var content: some View {
@@ -124,6 +140,7 @@ struct NoteRow: View {
             if batchMode {
                 Button(action:toggleSelected) { Image(systemName:isSelected ? "checkmark.square.fill" : "square").foregroundStyle(.secondary) }
                     .frame(height:lineHeight).padding(.top,firstLineTop).help("选择小记")
+                    .disabled(!canSelect).accessibilityLabel("选择小记").accessibilityValue(isSelected ? "已选择" : "未选择")
             }
             if !state.noteSimpleDisplay {
                 Button { edit { $0.isCompleted.toggle() } } label: {
@@ -137,8 +154,10 @@ struct NoteRow: View {
             VStack(alignment:.leading,spacing:3) {
                 HStack(alignment:.top,spacing:6) {
                     Group {
-                        if isCollapsed {
-                            NoteInlineText(text:NoteMarkdown.blocks(entry.text).first?.text ?? "空白小记",lineLimit:1,searchText:searchText,activated:{ _,_ in toggleCollapsed() })
+                        if isCollapsed, let block = NoteMarkdown.blocks(entry.text).first {
+                            NoteInlineText(text:block.text,lineLimit:1,searchText:searchText,verbatim:block.kind == .code) { offset,anchor in
+                                beginEditing(at:NoteMarkdown.sourceCaret(in:block,renderedOffset:offset),anchor:anchor)
+                            }
                         } else if isEditing {
                             NoteTextEditor(text:Binding(get:{ entry.text },set:{ text in edit { $0.text = text } }),height:$editorHeight,undo:undo,focus:true,ended:endEditing,initialCaretOffset:requestedCaretOffset,activation:editAnchor,caretChanged:{ requestedCaretOffset = $0 },continueWriting:continueWriting,editEnded:{ exitAnchor = $0 })
                                 .frame(minHeight:max(readingHeight - firstLineTop,lineHeight)).padding(.top,firstLineTop)
@@ -147,7 +166,7 @@ struct NoteRow: View {
                                 .frame(maxWidth:.infinity,alignment:.leading).onTapGesture(perform:startEditing)
                         } else {
                             NoteMarkdownView(text:entry.text,searchText:searchText,activated:{ offset,anchor in
-                                anchorGeneration = UUID(); requestedCaretOffset = offset; editAnchor = anchor; startEditing()
+                                beginEditing(at:offset,anchor:anchor)
                             })
                                 .background(GeometryReader { proxy in
                                     Color.clear.onAppear { readingHeight = proxy.size.height }
@@ -169,7 +188,8 @@ struct NoteRow: View {
                                     tagTitle:assignedTags.isEmpty ? "未归类" : assignedTags.map(\.name).joined(separator:"、"),
                                     categories:tags,selectedTagIDs:entry.tagIDs,chooseTag:{ id in edit { $0.tagIDs = id.map { [$0] } ?? [] } },
                                     highlighted:hovering || isEditing,lineCenter:firstLineTop + lineHeight / 2,collapsed:isCollapsed,canCollapse:canCollapse,
-                                    edit:startEditing,collapse:toggleCollapsed,time:{ timePicker = true },tags:{ tagPicker = true },remove:delete,reschedule:reschedule)
+                                    edit:startEditing,copyBody:copyBody,canCopyBody:canCopyBody,
+                                    collapse:toggleCollapsed,time:{ timePicker = true },tags:{ tagPicker = true },remove:delete,reschedule:reschedule)
                         .frame(width:20,height:lineHeight + firstLineTop)
                 }
                 if showTags, !assignedTags.isEmpty {
@@ -198,6 +218,13 @@ struct NoteRow: View {
             if swipeOffset != 0 { SettingsPalette(state.colorScheme ?? scheme).backing }
             else { RoundedRectangle(cornerRadius:7).fill(.primary.opacity(hovering && !isEditing ? 0.02 : 0)) }
         }
+        .contextMenu { if !isEditing { rowMenu } }
+    }
+    private func beginEditing(at offset: Int,anchor: NoteEditAnchor) {
+        anchorGeneration = UUID()
+        requestedCaretOffset = offset
+        editAnchor = anchor
+        startEditing()
     }
     private var tagPickerView: some View {
         VStack(alignment:.leading,spacing:10) {
@@ -210,8 +237,8 @@ struct NoteRow: View {
                             Button {
                                 edit { $0.tagIDs = [tag.id] }; tagPicker = false
                             } label: {
-                                HStack(spacing:7) { Circle().fill(NoteColors.color(tag.color)).frame(width:7,height:7); Text(tag.name); Spacer() }
-                            }.buttonStyle(.plain).help("移到此标签")
+                                HStack(spacing:7) { Circle().fill(NoteColors.color(tag.color)).frame(width:7,height:7); Text(tag.name).lineLimit(1); Spacer() }
+                            }.buttonStyle(.plain).help("移到「\(tag.name)」")
                             Button {
                                 edit { note in
                                     if note.tagIDs.contains(tag.id) { note.tagIDs.removeAll { $0 == tag.id } }
@@ -219,6 +246,8 @@ struct NoteRow: View {
                                 }
                             } label: { Image(systemName:entry.tagIDs.contains(tag.id) ? "checkmark.square.fill" : "square").foregroundStyle(.secondary) }
                                 .buttonStyle(.plain).help("保留其他标签并多选")
+                                .accessibilityLabel(tag.name)
+                                .accessibilityValue(entry.tagIDs.contains(tag.id) ? "已添加" : "未添加")
                         }
                     }
                 }.padding(.vertical,3)
@@ -229,9 +258,10 @@ struct NoteRow: View {
         VStack(alignment:.leading,spacing:12) {
             Text("预计完成时间").font(.system(size:12,weight:.medium))
             DatePicker("",selection:timeBinding,displayedComponents:.hourAndMinute).labelsHidden()
+                .accessibilityLabel("预计完成时间")
                 .environment(\.timeZone,state.engine.calendar.timeZone)
             HStack {
-                Button("移除") { edit { $0.dueMinutes = nil }; timePicker = false }
+                Button("移除") { edit { $0.dueMinutes = nil }; timePicker = false }.disabled(entry.dueMinutes == nil)
                 Spacer()
                 Button("完成") {
                     if entry.dueMinutes == nil { edit { $0.dueMinutes = 18 * 60 } }
@@ -242,20 +272,35 @@ struct NoteRow: View {
     }
     @ViewBuilder private var rowMenu: some View {
         Button("编辑正文",action:startEditing)
-        Button(isCollapsed ? "展开正文" : "折叠正文",action:toggleCollapsed)
+        Button("复制正文",action:copyBody).disabled(!canCopyBody)
+        Button(isCollapsed ? "展开正文" : "折叠正文",action:toggleCollapsed).disabled(!canCollapse)
         Button("预计完成时间…") { timePicker = true }
         Button("更换标签…") { tagPicker = true }
         Menu("移到日期") {
             Button("今天") { reschedule(.today) }
             Button("明天") { reschedule(.tomorrow) }
+            Button("顺延一天") { reschedule(.nextDay) }
             Button("选择日期…") { reschedule(.custom) }
         }
         Divider()
         Button("删除小记",role:.destructive,action:delete)
     }
+    private func copyBody() {
+        var source = entry.text
+        if let draft = state.activeNoteDraft {
+            if isEditing { draft.save() }
+            guard let current = draft.document.entries.first(where:{ $0.id == entry.id }) else { return }
+            source = current.text
+        }
+        guard !source.isEmpty else { return }
+        copyResult = state.copyText(source) ? "已复制正文" : "复制失败"
+    }
     private func swipeChanged(_ distance: CGFloat) { swipeOffset = max(-NoteSwipe.revealDistance,min(0,distance)) }
     private func swipeEnded(_ distance: CGFloat) {
-        guard NoteSwipe.shouldConfirmDelete(distance) else { withAnimation(.easeOut(duration:0.15)) { swipeOffset = 0 }; return }
+        guard NoteSwipe.shouldConfirmDelete(distance) else {
+            withAnimation(reducedMotion ? nil : .easeOut(duration:0.15)) { swipeOffset = 0 }
+            return
+        }
         swipeOffset = -NoteSwipe.revealDistance
         DispatchQueue.main.asyncAfter(deadline:.now()+0.15) { requestDelete() }
     }

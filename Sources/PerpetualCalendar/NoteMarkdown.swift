@@ -42,7 +42,7 @@ enum NoteMarkdown {
     }
     static func blocks(_ source: String) -> [Block] {
         var result: [Block] = [], buffer: [String] = [], code: [String] = []
-        var fenced = false, offset = 0, bufferStart = 0, codeStart = 0
+        var fenceLength = 0, offset = 0, bufferStart = 0, codeStart = 0
         func append(_ kind: Kind,_ text: String,_ start: Int,_ level: Int = 0,_ renderedPrefix: Int = 0,_ sourcePrefix: Int = 0) {
             result.append(Block(id:result.count,kind:kind,text:text,level:level,sourceStart:start,renderedPrefixLength:renderedPrefix,sourcePrefixLength:sourcePrefix))
         }
@@ -52,13 +52,21 @@ enum NoteMarkdown {
             let clean = line.trimmingCharacters(in:.whitespacesAndNewlines)
             let trim = clean.isEmpty ? 0 : (line as NSString).range(of:clean).location
             let cleanStart = lineStart + trim
-            if clean.hasPrefix("```") {
-                flush()
-                if fenced { append(.code,code.joined(separator:"\n"),codeStart); code = [] }
-                else { codeStart = offset }
-                fenced.toggle(); continue
+            let ticks = clean.prefix { $0 == "`" }.count
+            if fenceLength > 0 {
+                if ticks >= fenceLength && ticks == clean.count {
+                    append(.code,code.joined(separator:"\n"),codeStart)
+                    code = []
+                    fenceLength = 0
+                } else { code.append(line) }
+                continue
             }
-            if fenced { code.append(line); continue }
+            if ticks >= 3 && !clean.dropFirst(ticks).contains("`") {
+                flush()
+                codeStart = offset
+                fenceLength = ticks
+                continue
+            }
             if clean.isEmpty { flush(); continue }
             if clean == "---" || clean == "***" { flush(); append(.rule,"",cleanStart); continue }
             let hashes = clean.prefix { $0 == "#" }.count
@@ -78,7 +86,8 @@ enum NoteMarkdown {
             if buffer.isEmpty { bufferStart = lineStart }
             buffer.append(line)
         }
-        flush(); if fenced { append(.code,code.joined(separator:"\n"),codeStart) }
+        flush()
+        if fenceLength > 0 { append(.code,code.joined(separator:"\n"),codeStart) }
         return result
     }
     static func sourceCaret(in block: Block,renderedOffset: Int) -> Int {
@@ -312,7 +321,7 @@ struct NoteInlineText: NSViewRepresentable {
         let attributed = NSMutableAttributedString(attributedString:NoteMarkdown.highlighting(rendered,query:searchText))
         let paragraph = NSMutableParagraphStyle()
         paragraph.lineSpacing = 4
-        paragraph.lineBreakMode = lineLimit == 1 ? .byTruncatingTail : .byWordWrapping
+        paragraph.lineBreakMode = lineLimit == 1 ? .byTruncatingTail : verbatim ? .byCharWrapping : .byWordWrapping
         attributed.addAttribute(.paragraphStyle,value:paragraph,range:NSRange(location:0,length:attributed.length))
         label.maximumNumberOfLines = lineLimit
         label.lineBreakMode = paragraph.lineBreakMode

@@ -8,11 +8,20 @@ struct CalendarDateDetails: View {
 
     var body: some View {
         let date = state.selected, p = state.preferences
+        let sameMonth = state.engine.calendar.isDate(date,equalTo:state.month,toGranularity:.month)
         VStack(alignment:.leading,spacing:9) {
             Divider()
             HStack(alignment:.center,spacing:8) {
-                Text(state.engine.format(date,"M月d日")).font(.system(size:18,weight:.semibold))
-                Text(state.engine.format(date,"EEEE")).font(.system(size:13))
+                if sameMonth {
+                    Text(state.engine.format(date,"M月d日")).font(.system(size:18,weight:.semibold))
+                } else {
+                    Button { state.jump(to:date) } label: {
+                        Label(state.engine.format(date,"yyyy年M月d日"),systemImage:"arrow.uturn.backward")
+                            .font(.system(size:15,weight:.semibold)).foregroundStyle(state.accent)
+                    }.buttonStyle(.plain).help("返回选中日期所在月份")
+                        .accessibilityHint("返回选中日期所在月份")
+                }
+                Text(state.engine.format(date,"EEEE")).font(.system(size:13)).lineLimit(1)
                 Spacer(minLength:0)
                 if p.showMoon { moonButton(date) }
             }
@@ -26,6 +35,8 @@ struct CalendarDateDetails: View {
             if p.showHolidayCountdown { holidayCountdown(date) }
             if p.showNotes { noteButton(date) }
         }
+        .onChange(of:state.calendarSession) { _ in moonInfo = false }
+        .onChange(of:p.showMoon) { shown in if !shown { moonInfo = false } }
     }
 
     private func metadata(_ date: Date) -> some View {
@@ -110,9 +121,10 @@ struct CalendarDateDetails: View {
                     Capsule().fill(.primary.opacity(0.07))
                     Capsule().fill(LinearGradient(colors:[state.accent,state.accent.opacity(0.5),.orange.opacity(0.65)],
                                                   startPoint:.leading,endPoint:.trailing))
-                        .frame(width:max(2,geometry.size.width*progress.fraction))
+                        .frame(width:geometry.size.width*progress.fraction)
                 }
             }.frame(height:3)
+                .accessibilityHidden(true)
         }.padding(.vertical,3)
     }
 
@@ -120,28 +132,35 @@ struct CalendarDateDetails: View {
         let text: String
         if let next = state.holidays.nextBreak(after:date,engine:state.engine) {
             let days = state.engine.days(from:date,to:next.date)
-            text = days == 0 ? "今天是\(next.name)假期" : "距\(next.name)还有 \(days) 天"
+            if days == 0 {
+                let today = state.engine.calendar.isDate(date,inSameDayAs:state.currentDay)
+                text = "\(today ? "今天" : "当天")是\(next.name)假期"
+            } else { text = "距\(next.name)还有 \(days) 天" }
         } else {
             text = state.holidays.coveredYears.contains(state.engine.calendar.component(.year,from:date))
-                ? "本年已无后续假期 · 下一年度调休安排未收录" : "该年份调休安排未收录 · 节日与节气仍可查询"
+                ? "暂无已收录的后续假期" : "该年份调休安排未收录"
         }
         return Label(text,systemImage:"calendar.badge.clock").font(.system(size:10))
             .foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
     }
 
     private func noteButton(_ date: Date) -> some View {
-        VStack(spacing:4) {
+        let summary = state.note
+        let open = state.isShowingNote(on:date)
+        return VStack(spacing:4) {
             Divider()
             Button { state.toggleNoteEditor(date) } label: {
                 HStack(spacing:8) {
                     Image(systemName:"square.and.pencil").foregroundStyle(state.accent)
-                    Text("小记").fontWeight(.medium)
-                    Text(state.note.isEmpty ? "添加当天记录" : state.note.replacingOccurrences(of:"\n",with:" "))
-                        .lineLimit(1).foregroundStyle(state.note.isEmpty ? .secondary : .primary)
+                    Text("小记").fontWeight(.medium).fixedSize()
+                    Text(summary.isEmpty ? "添加当天记录" : summary)
+                        .lineLimit(1).foregroundStyle(summary.isEmpty ? .secondary : .primary)
                     Spacer(minLength:0)
-                    Image(systemName:"chevron.right").font(.system(size:9)).foregroundStyle(.secondary)
+                    Image(systemName:open ? "chevron.down" : "chevron.right").font(.system(size:9)).foregroundStyle(.secondary)
                 }.font(.system(size:12)).padding(.vertical,7).contentShape(Rectangle())
-            }.buttonStyle(.plain).help("小记 · 点击打开或关闭 · 仅保存在本机")
+            }.buttonStyle(.plain).help(open ? "关闭当天小记" : "打开当天小记")
+                .accessibilityLabel(summary.isEmpty ? "小记，添加当天记录" : "小记，" + summary)
+                .accessibilityValue(open ? "已打开" : "未打开")
         }
     }
 
@@ -152,10 +171,11 @@ struct CalendarDateDetails: View {
                 MoonDisc(fraction:moon.fraction).frame(width:22,height:22)
                 Text(moon.name).font(.system(size:10)).foregroundStyle(.secondary)
             }.fixedSize()
-        }.buttonStyle(.plain).popover(isPresented:$moonInfo) {
+        }.buttonStyle(.plain).help("查看月相详情").accessibilityLabel("月相，\(moon.name)")
+        .popover(isPresented:$moonInfo) {
             VStack(spacing:12) {
                 Text("月相小窗").font(.headline)
-                MoonDisc(fraction:moon.fraction).frame(width:88,height:88)
+                MoonDisc(fraction:moon.fraction).frame(width:88,height:88).accessibilityHidden(true)
                 Text(moon.name).font(.title3)
                 Text("估算月龄 \(moon.age,specifier:"%.1f") 天 · 照亮 \(moon.illumination*100,specifier:"%.0f")%")
                 Text("平均朔望月模型，仅作月相示意，非精密天文预报。").font(.caption).foregroundStyle(.secondary)

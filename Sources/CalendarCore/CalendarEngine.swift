@@ -33,6 +33,7 @@ public struct Zodiac: Equatable {
 }
 
 public struct CalendarEngine {
+    public static let supportedYears = 1901...2100
     public static let stems = Array("甲乙丙丁戊己庚辛壬癸").map(String.init)
     public static let branches = Array("子丑寅卯辰巳午未申酉戌亥").map(String.init)
     public static let animals = Array("鼠牛虎兔龙蛇马羊猴鸡狗猪").map(String.init)
@@ -49,11 +50,27 @@ public struct CalendarEngine {
     public func date(_ year: Int, _ month: Int, _ day: Int, hour: Int = 12, minute: Int = 0, second: Int = 0) -> Date {
         calendar.date(from: DateComponents(year: year, month: month, day: day, hour: hour, minute: minute, second: second))!
     }
+    public var supportedDates: ClosedRange<Date> {
+        date(Self.supportedYears.lowerBound, 1, 1, hour: 0)...date(Self.supportedYears.upperBound, 12, 31, hour: 23, minute: 59, second: 59)
+    }
     public func key(_ date: Date) -> String { format(date, "yyyy-MM-dd") }
+    public func supportedDate(from text: String) -> Date? {
+        let input = text.trimmingCharacters(in:.whitespacesAndNewlines)
+        guard input.utf8.count == 10 else { return nil }
+        let parts = input.split(separator:"-")
+        guard parts.count == 3, let year = Int(parts[0]), let month = Int(parts[1]), let day = Int(parts[2]),
+              Self.supportedYears.contains(year), (1...12).contains(month), (1...31).contains(day) else { return nil }
+        let candidate = date(year,month,day)
+        // Calendar normalizes dates such as February 30; require a canonical round trip.
+        return key(candidate) == input ? calendar.startOfDay(for:candidate) : nil
+    }
     public func format(_ date: Date, _ pattern: String) -> String {
+        formatter(pattern).string(from:date)
+    }
+    func formatter(_ pattern: String) -> DateFormatter {
         let f = DateFormatter(); f.calendar = calendar; f.timeZone = calendar.timeZone
         f.locale = Locale(identifier: "zh_CN"); f.dateFormat = pattern
-        return f.string(from: date)
+        return f
     }
     public func lunar(_ date: Date) -> LunarDate {
         let c = chinese.dateComponents([.year, .month, .day], from: date)

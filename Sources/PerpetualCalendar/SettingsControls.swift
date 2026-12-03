@@ -60,6 +60,7 @@ struct SettingsNavigation: View {
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduced
     @Namespace private var pill
+    @FocusState private var focusedTab: String?
     private let items = [
         ("appearance","外观","paintpalette","主题、玻璃、字体与动效"),
         ("calendar","日历","calendar","月历内容、日期详情与历法"),
@@ -76,6 +77,7 @@ struct SettingsNavigation: View {
                         VStack(spacing:5) {
                             Image(systemName:item.2).font(.system(size:14,weight:.medium))
                             Text(item.1).font(.system(size:11,weight:selection == item.0 ? .semibold : .regular))
+                                .lineLimit(1).minimumScaleFactor(0.75)
                         }
                         .foregroundStyle(selection == item.0 ? palette.text : palette.secondary)
                         .frame(maxWidth:.infinity).frame(height:46)
@@ -87,6 +89,13 @@ struct SettingsNavigation: View {
                             }
                         }.contentShape(RoundedRectangle(cornerRadius:9))
                     }.buttonStyle(.plain).help(item.3)
+                        .focused($focusedTab,equals:item.0)
+                        .overlay {
+                            if focusedTab == item.0 {
+                                RoundedRectangle(cornerRadius:9).strokeBorder(Color.accentColor,lineWidth:2)
+                                    .allowsHitTesting(false)
+                            }
+                        }
                         .accessibilityLabel(item.1+"，"+item.3)
                         .accessibilityAddTraits(selection == item.0 ? .isSelected : [])
                 }
@@ -131,6 +140,7 @@ struct JellySlider: View {
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduced
     @LocalState<Bool> private var dragging = false
+    @FocusState private var focused: Bool
     private var fraction: Double { min(1,max(0,(value-range.lowerBound)/(range.upperBound-range.lowerBound))) }
     var body: some View {
         let palette = SettingsPalette(scheme)
@@ -138,7 +148,7 @@ struct JellySlider: View {
             let span = max(1,geometry.size.width-22)
             ZStack(alignment:.leading) {
                 Capsule().fill(palette.track).frame(height:4).padding(.horizontal,11)
-                Capsule().fill(state.accent).frame(width:span*fraction+2,height:4).offset(x:11)
+                Capsule().fill(state.accent).frame(width:span*fraction,height:4).offset(x:11)
                 Circle().fill(palette.selection).overlay(Circle().strokeBorder(palette.border,lineWidth:1))
                     .shadow(color:.black.opacity(0.16),radius:2,y:1)
                     .frame(width:22,height:22).scaleEffect(dragging ? 1.13 : 1)
@@ -152,6 +162,12 @@ struct JellySlider: View {
                 .animation(JellyAnimation.motion(reduced),value:dragging)
         }.frame(height:28)
         .focusable()
+        .focused($focused)
+        .overlay {
+            if focused {
+                RoundedRectangle(cornerRadius:8).strokeBorder(state.accent,lineWidth:2).allowsHitTesting(false)
+            }
+        }
         .onMoveCommand { direction in
             let delta = step > 0 ? step : (range.upperBound-range.lowerBound)/100
             if direction == .left || direction == .down { update(value-delta) }

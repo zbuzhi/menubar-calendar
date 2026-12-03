@@ -32,11 +32,10 @@ struct SettingsView: View {
             HStack {
                 Text("设置").font(.system(size:17,weight:.semibold))
                 Spacer()
-                Text("即时预览").font(.system(size:10)).foregroundStyle(palette.secondary)
                 if embedded {
                     Button { withAnimation(motion) { state.settingsPresented = false } } label: {
                         Image(systemName:"xmark").font(.system(size:11,weight:.medium)).frame(width:24,height:24)
-                    }.buttonStyle(.plain).help("收起设置")
+                    }.buttonStyle(.plain).help("收起设置").accessibilityLabel("收起设置")
                 }
             }.padding(.horizontal,18).padding(.top,17).padding(.bottom,12)
             SettingsNavigation(selection:tabSelection)
@@ -51,8 +50,7 @@ struct SettingsView: View {
                     default: general
                     }
                 }.padding(16).frame(maxWidth:.infinity,alignment:.leading)
-                    .id(tab).transition(.opacity)
-            }.scrollIndicators(.hidden)
+            }.id(tab).transition(.opacity)
         }.frame(width:panelWidth,height:panelHeight)
         .background {
             if !embedded { PanelBackground() }
@@ -142,13 +140,17 @@ struct SettingsView: View {
             section("星座与节气图标") {
                 JellySegments("星座显示",selection:$state.preferences.zodiac,options:[("隐藏星座","hidden"),("图标","icon"),("小字","text")])
                 Toggle("显示节气图标",isOn:$state.preferences.termIcons)
-                if state.preferences.zodiac != "hidden" || state.preferences.termIcons {
+                if state.preferences.zodiac == "icon" || state.preferences.termIcons {
                     VStack(spacing:5) {
                         HStack(spacing:10) {
                             Text("图标大小").font(.system(size:12))
                             Spacer()
-                            ZodiacIcon(index:9).frame(width:state.effectiveIconSize,height:state.effectiveIconSize)
-                            Image(systemName:"leaf").font(.system(size:state.effectiveIconSize))
+                            if state.preferences.zodiac == "icon" {
+                                ZodiacIcon(index:9).frame(width:state.effectiveIconSize,height:state.effectiveIconSize)
+                            }
+                            if state.preferences.termIcons {
+                                Image(systemName:"leaf").font(.system(size:state.effectiveIconSize - 1))
+                            }
                             Text(String(format:"%.1f pt",state.effectiveIconSize)).font(.system(size:10,design:.monospaced)).foregroundStyle(palette.secondary).frame(width:46,alignment:.trailing)
                         }
                         JellySlider(title:"图标大小",value:Binding(get:{state.effectiveIconSize},set:{state.preferences.iconSize = CalendarMetrics.iconSize($0)}),range:CalendarMetrics.iconSizeRange,step:0.5)
@@ -221,7 +223,11 @@ struct SettingsView: View {
                     Text("先将应用放在固定位置，再开启登录自启。")
                 }.font(.system(size:11)).foregroundStyle(palette.secondary).padding(.top,10)
             }.font(.system(size:11)).modifier(SettingsCard()).animation(motion,value:dataInfo)
-            HStack { Text("日历 \(SoftwareUpdater.version)").font(.system(size:10)).foregroundStyle(palette.secondary); Spacer(); Button("退出") { NSApp.terminate(nil) } }.padding(.top,5)
+            HStack {
+                Text(AppBrand.name + " " + SoftwareUpdater.version).font(.system(size:10)).foregroundStyle(palette.secondary)
+                Spacer()
+                Button("退出") { state.activeNoteDraft?.save(); NSApp.terminate(nil) }
+            }.padding(.top,5)
         }
     }
     private var updates: some View {
@@ -246,13 +252,13 @@ struct SettingsView: View {
 struct FormatPart: Identifiable { let id: UUID; var value: String; init(_ value:String) { self.id = UUID(); self.value = value } }
 struct FormatEditor: View {
     @EnvironmentObject var state: AppState
-    @LocalState<String> private var target = "menu"
     @LocalState<[FormatPart]> private var parts = []
     @LocalState<UUID?> private var dragged = nil
     @LocalState<String> private var presetName = ""
     @LocalState<String> private var literal = ""
     @LocalState<UUID?> private var editingID = nil
     @LocalState<String> private var editValue = ""
+    private var target: String { state.formatTarget }
     private var template: Binding<String> {
         Binding(get:{ target == "menu" ? state.preferences.menuTemplate : target == "clock" ? state.preferences.clockTemplate : state.preferences.copyTemplate },set:{ value in
             if target == "menu" { state.preferences.menuTemplate = value }
@@ -273,8 +279,7 @@ struct FormatEditor: View {
     private var motion: Animation? { reduced ? nil : .spring(response:0.28,dampingFraction:0.82) }
     var body: some View {
         VStack(alignment:.leading,spacing:12) {
-            JellySegments("编辑位置",selection:$target,options:[("菜单栏","menu"),("底部时钟","clock"),("复制格式","copy")])
-                .onChange(of:target) { value in state.formatTarget = value; reload() }
+            JellySegments("编辑位置",selection:$state.formatTarget,options:[("菜单栏","menu"),("底部时钟","clock"),("复制格式","copy")])
             livePreview
             presetGrid
             DisclosureGroup("自定义组合",isExpanded:$customExpanded) {
@@ -286,15 +291,25 @@ struct FormatEditor: View {
             }.font(.system(size:12)).animation(motion,value:customExpanded).animation(motion,value:templateExpanded)
             DisclosureGroup("个人预设与复制收藏",isExpanded:$favoritesExpanded) { favoritesEditor.padding(.top,10) }
                 .font(.system(size:12)).animation(motion,value:favoritesExpanded)
-        }.onAppear { target = state.formatTarget; reload() }
+        }.onAppear { reload() }
+        .onChange(of:target) { _ in editingID = nil; dragged = nil; reload() }
+        .onChange(of:template.wrappedValue) { value in
+            if parts.map(\.value).joined() != value { reload() }
+        }
     }
     private var livePreview: some View {
-            TimelineView(.periodic(from:.now,by:1)) { context in
-                VStack(alignment:.leading,spacing:7) {
-                    Text("实时预览 · 北京时间").font(.caption).foregroundStyle(.secondary)
-                    Text(state.render(template.wrappedValue,at:context.date)).font(.system(size:20,weight:.semibold,design:.monospaced)).textSelection(.enabled).frame(maxWidth:.infinity,minHeight:32)
-                }.modifier(SettingsCard())
-            }
+        let value = template.wrappedValue
+        let interval = DateFormats.refreshInterval(for:value)
+        let start = floor(state.clockStart.timeIntervalSince1970 / interval) * interval
+        return TimelineView(.periodic(from:Date(timeIntervalSince1970:start),by:interval)) { context in
+            VStack(alignment:.leading,spacing:7) {
+                Text("实时预览 · 北京时间").font(.caption).foregroundStyle(.secondary)
+                let preview = state.render(value,at:context.date)
+                Text(preview.trimmingCharacters(in:.whitespaces).isEmpty ? "当前格式无内容" : preview)
+                    .font(.system(size:20,weight:.semibold,design:.monospaced))
+                    .textSelection(.enabled).frame(maxWidth:.infinity,minHeight:32)
+            }.modifier(SettingsCard())
+        }
     }
     private var tokenEditor: some View {
             VStack(alignment:.leading,spacing:12) {
@@ -303,9 +318,10 @@ struct FormatEditor: View {
                 LazyVGrid(columns:[GridItem(.adaptive(minimum:65),spacing:5)],spacing:6) {
                     ForEach(parts) { part in
                         Button { editingID = part.id; editValue = part.value } label: {
-                            Text(label(part.value)).font(.system(size:11)).padding(7).frame(maxWidth:.infinity)
+                            Text(label(part.value)).font(.system(size:11)).lineLimit(1)
+                                .padding(7).frame(maxWidth:.infinity)
                                 .background(part.value.hasPrefix("{") ? state.accent.opacity(0.13) : .primary.opacity(0.06),in:RoundedRectangle(cornerRadius:6))
-                        }.buttonStyle(.plain)
+                        }.buttonStyle(.plain).help(label(part.value))
                         .onDrag { dragged = part.id; return NSItemProvider(object:part.id.uuidString as NSString) }
                         .onDrop(of:[UTType.text],delegate:PartDrop(item:part.id,parts:$parts,dragged:$dragged,onChange:sync,animation:motion))
                         .contextMenu { Button("删除") { parts.removeAll { $0.id == part.id }; sync() } }
@@ -320,15 +336,18 @@ struct FormatEditor: View {
                     }
                 }
                 Menu { ForEach(DateFormats.fields,id:\.1) { name, token in Button(name) { parts.append(FormatPart("{\(token)}")); sync() } } } label: { Label("添加字段",systemImage:"plus") }
-                HStack(spacing:5) { ForEach([".","-","/","·"," ","年","月","日",":","｜"],id:\.self) { value in Button(value == " " ? "空格" : value) { parts.append(FormatPart(value)); sync() }.font(.caption) } }
+                LazyVGrid(columns:[GridItem(.adaptive(minimum:34),spacing:5)],spacing:5) {
+                    ForEach([".","-","/","·"," ","年","月","日",":","｜"],id:\.self) { value in
+                        Button(value == " " ? "空格" : value) { parts.append(FormatPart(value)); sync() }.font(.caption)
+                    }
+                }
                 HStack { TextField("自定义连接符或文字",text:$literal).textFieldStyle(.roundedBorder); Button("添加") { guard !literal.isEmpty else { return }; parts.append(FormatPart(literal)); literal = ""; sync() } }
             }
     }
     private var templateEditor: some View {
             VStack(alignment:.leading,spacing:9) {
                 
-                TextField("例如 {yyyy}-{MM}-{dd}",text:template).textFieldStyle(.roundedBorder).font(.system(size:11,design:.monospaced)).onSubmit { reload() }
-                Button("应用到标签编辑器") { reload() }.font(.caption)
+                TextField("例如 {yyyy}-{MM}-{dd}",text:template).textFieldStyle(.roundedBorder).font(.system(size:11,design:.monospaced))
                 Text("字段使用 {花括号}，其他字符原样输出。可选内容写成 [ · {term}]，没有节气时整段隐藏。数字是否补零、汉字年份、农历与时辰都通过字段选择。") .font(.caption).foregroundStyle(.secondary)
                 if invalidTokens { Text("存在未知字段，请检查花括号中的名称。") .font(.caption).foregroundStyle(.orange) }
             }
@@ -347,15 +366,18 @@ struct FormatEditor: View {
             VStack(alignment:.leading,spacing:10) {
                 
                 HStack { TextField("预设名称",text:$presetName).textFieldStyle(.roundedBorder); Button("保存") {
-                    guard !presetName.trimmingCharacters(in:.whitespaces).isEmpty else { return }
-                    state.preferences.favorites.append(SavedFormat(name:presetName,template:template.wrappedValue)); presetName = ""
-                }.disabled(presetName.trimmingCharacters(in:.whitespaces).isEmpty) }
+                    let name = presetName.trimmingCharacters(in:.whitespacesAndNewlines)
+                    guard !name.isEmpty else { return }
+                    state.preferences.favorites.append(SavedFormat(name:name,template:template.wrappedValue)); presetName = ""
+                }.disabled(presetName.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty) }
                 ForEach(Array(state.preferences.favorites.enumerated()),id:\.element.id) { index, f in
                     HStack {
-                        Button(f.name) { template.wrappedValue = f.template; reload() }
+                        Button { template.wrappedValue = f.template; reload() } label: { Text(f.name).lineLimit(1) }
+                            .help(f.name)
                         Spacer()
                         Button { state.copy(f.template) } label: { Image(systemName:"doc.on.doc") }.help("复制当前时间")
-                        Button { if index > 0 { state.preferences.favorites.swapAt(index,index-1) } } label: { Image(systemName:"arrow.up") }.disabled(index == 0)
+                        Button { if index > 0 { state.preferences.favorites.swapAt(index,index-1) } } label: { Image(systemName:"arrow.up") }
+                            .disabled(index == 0).help("上移预设").accessibilityLabel("上移预设")
                         Button { state.preferences.favorites.removeAll { $0.id == f.id } } label: { Image(systemName:"trash") }.help("移除预设")
                     }.font(.caption)
                 }
@@ -363,15 +385,10 @@ struct FormatEditor: View {
     }
     private var invalidTokens: Bool {
         let known = Set(DateFormats.fields.map { "{\($0.1)}" })
-        return tokenize(template.wrappedValue).contains { $0.hasPrefix("{") && !known.contains($0) }
+        return DateFormats.templateParts(template.wrappedValue).contains { ($0.hasPrefix("{") || $0 == "}") && !known.contains($0) }
     }
     private func label(_ value:String) -> String { if value == " " { return "空格" }; return DateFormats.fields.first { "{\($0.1)}" == value }?.0 ?? value }
-    private func tokenize(_ value:String) -> [String] {
-        let regex = try! NSRegularExpression(pattern:"\\{[^}]*\\}|[^{}]")
-        let ns = value as NSString
-        return regex.matches(in:value,range:NSRange(location:0,length:ns.length)).map { ns.substring(with:$0.range) }
-    }
-    private func reload() { parts = tokenize(template.wrappedValue).map(FormatPart.init) }
+    private func reload() { parts = DateFormats.templateParts(template.wrappedValue).map(FormatPart.init) }
     private func sync() { template.wrappedValue = parts.map(\.value).joined() }
 }
 struct PartDrop: DropDelegate {

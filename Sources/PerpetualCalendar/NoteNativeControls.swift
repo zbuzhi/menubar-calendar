@@ -55,22 +55,35 @@ struct NoteTagContextMenu: NSViewRepresentable {
     }
 }
 
-/// Ends a native editing session on clicks elsewhere without consuming the click intended for a control.
+/// Ends editing on clicks elsewhere inside the note window without consuming the click.
 struct NoteEditingBoundary: NSViewRepresentable {
+    let windowChanged: (NSWindow?) -> Void
     func makeCoordinator() -> Coordinator { Coordinator() }
-    func makeNSView(context: Context) -> NSView {
-        let view = NSView(); context.coordinator.view = view; context.coordinator.start(); return view
+    func makeNSView(context: Context) -> BoundaryView {
+        let view = BoundaryView()
+        view.windowChanged = windowChanged
+        context.coordinator.view = view
+        context.coordinator.start()
+        return view
     }
-    func updateNSView(_ view: NSView,context: Context) {}
-    static func dismantleNSView(_ view: NSView,coordinator: Coordinator) { coordinator.stop() }
+    func updateNSView(_ view: BoundaryView,context: Context) { view.windowChanged = windowChanged }
+    static func dismantleNSView(_ view: BoundaryView,coordinator: Coordinator) { coordinator.stop() }
+
+    final class BoundaryView: NSView {
+        var windowChanged: ((NSWindow?) -> Void)?
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            windowChanged?(window)
+        }
+    }
     @MainActor final class Coordinator {
         weak var view: NSView?
         var monitor: Any?
         func start() {
             monitor = NSEvent.addLocalMonitorForEvents(matching:[.leftMouseUp,.rightMouseDown]) { [weak self] event in
                 guard let viewport = self?.view, let window = viewport.window,
+                      event.window === window,
                       let text = window.firstResponder as? GrowingNoteTextView else { return event }
-                guard event.window === window else { window.makeFirstResponder(nil); return event }
                 var active = text.convert(text.bounds.intersection(text.visibleRect),to:nil).intersection(viewport.convert(viewport.bounds,to:nil))
                 var ancestor = text.superview
                 while let view = ancestor {
@@ -158,6 +171,8 @@ struct NoteRowSettings: NSViewRepresentable {
     let collapsed: Bool
     var canCollapse = true
     let edit: () -> Void
+    let copyBody: () -> Void
+    let canCopyBody: Bool
     let collapse: () -> Void
     let time: () -> Void
     let tags: () -> Void
@@ -186,7 +201,13 @@ struct NoteRowSettings: NSViewRepresentable {
         override func mouseDown(with event: NSEvent) { present(event) }
         override func rightMouseDown(with event: NSEvent) { present(event) }
         private func present(_ event: NSEvent) {
-            guard let value = configuration else { return }
+            guard let menu = makeMenu() else { return }
+            open = true; needsDisplay = true; displayIfNeeded()
+            NSMenu.popUpContextMenu(menu,with:event,for:self)
+            open = false; needsDisplay = true
+        }
+        func makeMenu() -> NSMenu? {
+            guard let value = configuration else { return nil }
             let menu = NSMenu()
             let tagItem = NSMenuItem(title:"标签：" + value.tagTitle,action:nil,keyEquivalent:"")
             let tagMenu = NSMenu()
@@ -203,26 +224,27 @@ struct NoteRowSettings: NSViewRepresentable {
             tagItem.submenu = tagMenu; menu.addItem(tagItem); menu.addItem(.separator())
             let moveItem = NSMenuItem(title:"移到日期",action:nil,keyEquivalent:"")
             let moveMenu = NSMenu()
-            for (title,selector) in [("今天",#selector(moveToday)),("明天",#selector(moveTomorrow)),("选择日期…",#selector(moveCustom))] {
+            for (title,selector) in [("今天",#selector(moveToday)),("明天",#selector(moveTomorrow)),("顺延一天",#selector(moveNextDay)),("选择日期…",#selector(moveCustom))] {
                 let item = NSMenuItem(title:title,action:selector,keyEquivalent:""); item.target = self; moveMenu.addItem(item)
             }
             moveItem.submenu = moveMenu; menu.addItem(moveItem)
-            for (title,selector) in [("编辑正文",#selector(editNote)),(value.collapsed ? "展开正文" : "折叠正文",#selector(collapseNote)),("预计完成时间…",#selector(pickTime)),("删除小记",#selector(removeNote))] {
+            for (title,selector) in [("编辑正文",#selector(editNote)),("复制正文",#selector(copyNoteBody)),(value.collapsed ? "展开正文" : "折叠正文",#selector(collapseNote)),("预计完成时间…",#selector(pickTime)),("删除小记",#selector(removeNote))] {
                 if selector == #selector(collapseNote), !value.canCollapse { continue }
+                if selector == #selector(copyNoteBody), !value.canCopyBody { continue }
                 let item = NSMenuItem(title:title,action:selector,keyEquivalent:""); item.target = self; menu.addItem(item)
             }
-            open = true; needsDisplay = true; displayIfNeeded()
-            NSMenu.popUpContextMenu(menu,with:event,for:self)
-            open = false; needsDisplay = true
+            return menu
         }
         @objc func assignTag(_ sender: NSMenuItem) { configuration?.chooseTag((sender.representedObject as? String).flatMap(UUID.init(uuidString:))) }
         @objc func pickTags() { configuration?.tags() }
         @objc func editNote() { configuration?.edit() }
+        @objc func copyNoteBody() { configuration?.copyBody() }
         @objc func collapseNote() { configuration?.collapse() }
         @objc func pickTime() { configuration?.time() }
         @objc func removeNote() { configuration?.remove() }
         @objc func moveToday() { configuration?.reschedule(.today) }
         @objc func moveTomorrow() { configuration?.reschedule(.tomorrow) }
+        @objc func moveNextDay() { configuration?.reschedule(.nextDay) }
         @objc func moveCustom() { configuration?.reschedule(.custom) }
     }
 }

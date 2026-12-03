@@ -21,6 +21,27 @@ public enum DateFormats {
         ("仅日期", "{yyyy}-{MM}-{dd}"), ("公农历", "{MM}-{dd}｜{lunar}")
     ]
     public static let copyDefaults = ["{yyyy}年{M}月{d}日 {HH}:{mm}:{ss}", "{yyyy} 年 {M} 月 {d} 日 {HH}:{mm}:{ss}", "{yyyy}-{MM}-{dd} {HH}:{mm}:{ss}", "{yyyy}/{MM}/{dd} {HH}:{mm}:{ss}", "{yyyy}-{MM}-{dd}", "{HH}:{mm}:{ss}"]
+    private static let tokens = Set(fields.map(\.1))
+    private static let fieldPattern = try! NSRegularExpression(pattern:"\\{([^{}]*)\\}")
+    private static let optionalPattern = try! NSRegularExpression(pattern:"\\[([^\\[\\]]*)\\]")
+
+    public static func refreshInterval(for template: String) -> TimeInterval {
+        template.contains("{ss}") ? 1 : 60
+    }
+
+    public static func templateParts(_ template: String) -> [String] {
+        let matches = fieldPattern.matches(in:template,range:NSRange(template.startIndex...,in:template))
+        var parts: [String] = []
+        var cursor = template.startIndex
+        for match in matches {
+            guard let range = Range(match.range,in:template) else { continue }
+            parts.append(contentsOf:template[cursor..<range.lowerBound].map(String.init))
+            parts.append(String(template[range]))
+            cursor = range.upperBound
+        }
+        parts.append(contentsOf:template[cursor...].map(String.init))
+        return parts
+    }
     public static func chineseDigits(_ n: Int) -> String {
         let chars = Array("〇一二三四五六七八九")
         return String(n).compactMap { $0.wholeNumberValue.map { chars[$0] } }.map(String.init).joined()
@@ -32,32 +53,69 @@ public enum DateFormats {
         return a[n / 10] + "十" + (n % 10 == 0 ? "" : a[n % 10])
     }
     public static func render(_ template: String, date: Date, engine: CalendarEngine, iso: Bool = true) -> String {
-        let c = engine.calendar.dateComponents([.year,.month,.day], from: date)
-        let l = engine.lunar(date)
-        let term = SolarTerms.on(date, engine: engine)?.name ?? ""
-        let values: [String: String] = [
-            "cnYear":chineseDigits(c.year!), "cnShortYear":chineseDigits(c.year! % 100),
-            "cnMonth":chineseNumber(c.month!), "cnDay":chineseNumber(c.day!),
-            "weekday":engine.format(date,"EEEE"), "weekShort":engine.format(date,"EEE"),
-            "ganzhi":l.yearName, "animal":l.animal, "lunarMonth":l.monthName, "lunarDay":l.dayName, "lunar":l.monthName+l.dayName,
-            "branch":engine.traditionalTime(date,detailed:false), "ke":engine.traditionalTime(date), "term":term,
-            "zodiac":engine.zodiac(date).name, "dayOfYear":String(engine.progress(date,lunar:false).day), "week":String(engine.week(date,iso:iso).week), "ampm":engine.format(date,"a")
-        ]
-        var result = template
-        for (name, token) in fields {
-            _ = name
-            result = result.replacingOccurrences(of:"{\(token)}", with: values[token] ?? engine.format(date,token))
+        var values: [String:String] = [:]
+        var lunarDate: LunarDate?
+        func lunar() -> LunarDate {
+            if let lunarDate { return lunarDate }
+            let value = engine.lunar(date)
+            lunarDate = value
+            return value
         }
-        // Optional segments are explicit: [ · {term}] disappears as a whole on non-term days.
-        if let regex = try? NSRegularExpression(pattern: "\\[([^\\[\\]]*)\\]") {
-            let source = result as NSString
-            for match in regex.matches(in:result, range:NSRange(location:0,length:source.length)).reversed() {
-                let inner = source.substring(with: match.range(at:1))
-                let hasContent = inner.unicodeScalars.contains { CharacterSet.letters.contains($0) || CharacterSet.decimalDigits.contains($0) }
-                let range = Range(match.range,in:result)!
-                result.replaceSubrange(range, with:hasContent ? inner : "")
+        func value(for token: String) -> String {
+            if let cached = values[token] { return cached }
+            let value: String
+            switch token {
+            case "cnYear": value = chineseDigits(engine.calendar.component(.year,from:date))
+            case "cnShortYear": value = chineseDigits(engine.calendar.component(.year,from:date) % 100)
+            case "cnMonth": value = chineseNumber(engine.calendar.component(.month,from:date))
+            case "cnDay": value = chineseNumber(engine.calendar.component(.day,from:date))
+            case "weekday": value = engine.format(date,"EEEE")
+            case "weekShort": value = engine.format(date,"EEE")
+            case "ganzhi": value = lunar().yearName
+            case "animal": value = lunar().animal
+            case "lunarMonth": value = lunar().monthName
+            case "lunarDay": value = lunar().dayName
+            case "lunar": value = lunar().monthName + lunar().dayName
+            case "branch": value = engine.traditionalTime(date,detailed:false)
+            case "ke": value = engine.traditionalTime(date)
+            case "term": value = SolarTerms.on(date,engine:engine)?.name ?? ""
+            case "zodiac": value = engine.zodiac(date).name
+            case "dayOfYear": value = String(engine.progress(date,lunar:false).day)
+            case "week": value = String(engine.week(date,iso:iso).week)
+            case "ampm": value = engine.format(date,"a")
+            default: value = engine.format(date,token)
             }
+            values[token] = value
+            return value
         }
-        return result.replacingOccurrences(of:"\n",with:" ").prefix(160).description
+        func renderFields(_ segment: Substring,optional: Bool = false) -> String {
+            var result = ""
+            var cursor = segment.startIndex
+            let text = String(segment)
+            for match in fieldPattern.matches(in:text,range:NSRange(text.startIndex...,in:text)) {
+                guard let field = Range(match.range,in:segment),
+                      let key = Range(match.range(at:1),in:segment) else { continue }
+                let token = String(segment[key])
+                guard tokens.contains(token) else { continue }
+                let value = value(for:token)
+                if optional && value.isEmpty { return "" }
+                result += segment[cursor..<field.lowerBound] + value
+                cursor = field.upperBound
+            }
+            result += segment[cursor...]
+            return result
+        }
+        var result = ""
+        var cursor = template.startIndex
+        for match in optionalPattern.matches(in:template,range:NSRange(template.startIndex...,in:template)) {
+            guard let segment = Range(match.range,in:template),
+                  let content = Range(match.range(at:1),in:template) else { continue }
+            result += renderFields(template[cursor..<segment.lowerBound])
+            let rendered = renderFields(template[content],optional:true)
+            if rendered.contains(where:{ $0.isLetter || $0.isNumber }) { result += rendered }
+            cursor = segment.upperBound
+        }
+        result += renderFields(template[cursor...])
+        return String(result.prefix(160).map { $0.isNewline ? " " : $0 })
     }
 }

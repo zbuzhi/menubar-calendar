@@ -15,7 +15,26 @@ func checkNoteQueries() {
     XCTAssertEqual(query.entries(in:document).map(\.id),[current.id,completed.id])
     query.completion = .incomplete
     XCTAssertEqual(query.entries(in:document).map(\.id),[current.id])
-    XCTAssertEqual(query.entries(in:document,preservingIDs:[completed.id]).map(\.id),[current.id,completed.id])
+    let feedback = query.results(in:document,preservingIDs:[completed.id])
+    XCTAssertEqual(feedback.displayed.map(\.id),[current.id,completed.id])
+    XCTAssertEqual(feedback.matchingIDs,[current.id])
+    let explicitIDs: Set<UUID> = [current.id,completed.id,history.id,other.id]
+    XCTAssertEqual(query.exportSource(in:document,selectedIDs:explicitIDs).entries.map(\.id),[current.id])
+    XCTAssertTrue(query.exportSource(in:document,selectedIDs:[completed.id]).entries.isEmpty)
+    XCTAssertTrue(query.exportSource(in:document,selectedIDs:[]).entries.isEmpty)
+    // With no explicit selection, the export sheet may broaden its dates and tags, keeping its content filters.
+    XCTAssertEqual(query.exportSource(in:document).entries.map(\.id),[current.id,history.id,other.id])
+    // An input-method commit can remove the last selected match while the export sheet is opening.
+    var edited = document
+    let neighbor = NoteEntry(date:current.date,text:current.text,tagIDs:current.tagIDs)
+    edited.entries.append(neighbor)
+    let beforeCommit: Set<UUID> = [current.id]
+    edited.entries[0].text = "已改名"
+    let requestedExport = query.exportSource(in:edited,selectedIDs:beforeCommit)
+    XCTAssertTrue(requestedExport.entries.isEmpty)
+    XCTAssertEqual(query.entries(in:edited).map(\.id),[neighbor.id])
+    edited.entries[0].text = current.text
+    XCTAssertTrue(requestedExport.entries.isEmpty)
     XCTAssertEqual(query.entries(in:document,preservingIDs:[]).map(\.id),[current.id])
     query.completion = .completed
     XCTAssertEqual(query.entries(in:document).map(\.id),[completed.id])
@@ -29,13 +48,22 @@ func checkNoteQueries() {
     XCTAssertEqual(query.entries(in:document).map(\.id),[history.id,current.id])
     query.text = "没有匹配的文字"
     XCTAssertTrue(query.entries(in:document).isEmpty)
-    XCTAssertEqual(query.entries(in:document,preserving:current.id).map(\.id),[current.id])
+    let editor = query.results(in:document,preserving:current.id,preservingIDs:[completed.id])
+    XCTAssertEqual(editor.displayed.map(\.id),[current.id])
+    XCTAssertTrue(editor.matchingIDs.isEmpty)
     // Keeping an editor must not bypass the selected date or tag.
     query.range = day
     XCTAssertTrue(query.entries(in:document,preserving:history.id).isEmpty)
     XCTAssertTrue(query.entries(in:document,preserving:other.id).isEmpty)
     query.text = " \n "; query.completion = .all
     XCTAssertTrue(!query.hasContentFilters)
+
+    var tagged = completed
+    tagged.tagIDs.append(otherTag.id)
+    let blank = NoteEntry(date:"2026-10-27",text:" \n ",tagIDs:[tag.id])
+    let ordered = NoteDocument(tags:[tag,otherTag],entries:[current,history,tagged,blank])
+    let exported = ordered.exportEntries(from:"2026-10-27",through:"2026-10-27",tagIDs:[tag.id,otherTag.id],includeUntagged:false)
+    XCTAssertEqual(exported.map(\.id),[current.id,tagged.id])
 
     let september = NoteDateRange(scope:.custom,anchor:today,from:engine.date(2026,9,1),through:engine.date(2026,9,30),engine:engine)
     let insertion = september.insertionDate(anchor:today,now:today,engine:engine)

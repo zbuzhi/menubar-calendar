@@ -87,18 +87,22 @@ public struct NoteDocument: Codable, Equatable {
         return min(1,max(0,now.timeIntervalSince(created) / due.timeIntervalSince(created)))
     }
     public func exportEntries(from start: String? = nil,through end: String? = nil,tagIDs: Set<UUID>,includeUntagged: Bool) -> [NoteEntry] {
-        displayEntries().filter { entry in
+        let matches = entries.filter { entry in
             (start == nil || entry.date >= start!) && (end == nil || entry.date <= end!) &&
             (entry.tagIDs.isEmpty ? includeUntagged : !tagIDs.isDisjoint(with:entry.tagIDs)) &&
             !entry.text.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty
         }
+        return Self.orderedForDisplay(matches)
     }
     public static func isEmptyDraft(_ entry: NoteEntry) -> Bool {
         entry.text.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty && entry.tagIDs.isEmpty && entry.dueMinutes == nil && !entry.isCompleted
     }
     public func cleaned() -> NoteDocument { var copy = self; copy.entries.removeAll(where:Self.isEmptyDraft); return copy }
     public func displayEntries(date: String? = nil,tagID: UUID? = nil) -> [NoteEntry] {
-        entries(date:date,tagID:tagID).enumerated().sorted { lhs,rhs in
+        Self.orderedForDisplay(entries(date:date,tagID:tagID))
+    }
+    static func orderedForDisplay(_ entries: [NoteEntry]) -> [NoteEntry] {
+        entries.enumerated().sorted { lhs,rhs in
             if lhs.element.date != rhs.element.date { return lhs.element.date < rhs.element.date }
             let left = lhs.element.dueMinutes ?? Int.max, right = rhs.element.dueMinutes ?? Int.max
             return left == right ? lhs.offset < rhs.offset : left < right
@@ -119,6 +123,32 @@ public struct NoteDocument: Codable, Equatable {
             entries[i].date = key; entries[i].updatedAt = now; count += 1
         }
         return count
+    }
+    /// A malformed legacy day or a result outside the yyyy-MM-dd storage format cancels the whole move.
+    public mutating func postponeOneDay(_ ids: Set<UUID>,engine: CalendarEngine = CalendarEngine(),now: Date = Date()) -> Int? {
+        postponeWithDestination(ids,engine:engine,now:now)?.count
+    }
+    /// A common day can be opened directly after a single-day move.
+    public mutating func postponeWithDestination(_ ids: Set<UUID>,engine: CalendarEngine = CalendarEngine(),now: Date = Date()) -> (count: Int, commonDay: Date?)? {
+        let indices = entries.indices.filter { ids.contains(entries[$0].id) }
+        let formatter = engine.formatter("yyyy-MM-dd")
+        var destinations: [String:String] = [:]
+        var commonDay: Date?
+        for index in indices {
+            let key = entries[index].date
+            if destinations[key] != nil { continue }
+            guard key.utf8.count == 10, let date = formatter.date(from:key), formatter.string(from:date) == key,
+                  let next = engine.calendar.date(byAdding:.day,value:1,to:date) else { return nil }
+            let destination = formatter.string(from:next)
+            guard destination.utf8.count == 10, destination > key else { return nil }
+            destinations[key] = destination
+            commonDay = destinations.count == 1 ? next : nil
+        }
+        for index in indices {
+            entries[index].date = destinations[entries[index].date]!
+            entries[index].updatedAt = now
+        }
+        return (indices.count,commonDay)
     }
 }
 

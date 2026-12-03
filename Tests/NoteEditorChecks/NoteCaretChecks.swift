@@ -28,6 +28,10 @@ import SwiftUI
   check("[链接](https://repeat.test/xx) 后面","后面")
   check("\\*普通\\* **加粗**","普通")
   if NoteMarkdown.inlineSourceOffset(1,in:"&amp;a") != 5 { print("FAIL entity caret"); failures += 1 }
+  let fenced = NoteMarkdown.blocks("````swift\n```literal\n```\n````\n下一段")
+  if fenced.map(\.kind) != [.code,.paragraph] || fenced.first?.text != "```literal\n```" {
+   print("FAIL nested backticks must remain in a longer fence"); failures += 1
+  }
   check("第一行\n**第二行**\n第三行","第二行")
   check("第一行\n**第二行**\n第三行","第三行")
   check("**👨‍👩‍👧‍👦家庭** 😀","家庭")
@@ -64,6 +68,8 @@ import SwiftUI
   checkTyping("开头 结尾",NSRange(location:3,length:0),["中文","单词"],marked:true)
   checkTyping("替换旧词末尾",NSRange(location:2,length:2),["新词","😀"],marked:true)
   checkTyping("## 标题\n**加粗** ",NSRange(location:13,length:0),["中文","👨‍👩‍👧‍👦","继续"],marked:true)
+  let longParagraph = String(repeating:"长段落选词与换行。",count:100)
+  checkTyping(longParagraph,NSRange(location:400,length:2),["中文","继续选词","😀"],marked:true)
   // SwiftUI can refresh from a selection/height change before its binding snapshot catches up.
   var snapshot = "前缀 "
   var inputSaved = snapshot
@@ -94,6 +100,16 @@ import SwiftUI
   inputView.setSelectedRange(selectionToStyle)
   inputCoordinator.style(inputView)
   if inputView.selectedRange() != selectionToStyle { print("FAIL styling selection preservation"); failures += 1 }
+  snapshot = "候选后的内容"
+  inputCoordinator.synchronizeText(inputView)
+  if inputView.selectedRange() != selectionToStyle { print("FAIL undo selection preservation"); failures += 1 }
+  inputView.setSelectedRange(NSRange(location:1,length:0))
+  snapshot = "😀" + longParagraph
+  inputCoordinator.synchronizeText(inputView)
+  if inputView.selectedRange().location != 0 { print("FAIL caret must stay on a character boundary"); failures += 1 }
+  let narrowHeight = inputCoordinator.measure(inputView,width:150)
+  let wideHeight = inputCoordinator.measure(inputView,width:360)
+  if narrowHeight <= wideHeight { print("FAIL long text must reflow when the editor grows"); failures += 1 }
   let source = "## 标题 **强调**\n\n> 引用 *内容*\n\n- [ ] 任务 **文字**\n\n```swift\nlet x = 1\n```"
   for (block,word) in zip(NoteMarkdown.blocks(source),["强调","内容","文字","let"]) {
    let displayed = block.kind == .code ? block.text : String(NoteMarkdown.inline(block.text).characters)

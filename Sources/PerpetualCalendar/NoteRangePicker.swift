@@ -37,13 +37,18 @@ struct NoteRangePicker: View {
                 }
             }
             HStack {
-                Text(range.start.map { $0 + " — " + (range.end ?? $0) } ?? "全部日期").font(.system(size:11)).foregroundStyle(.secondary)
+                Text(range.start.map { start in
+                    guard let end = range.end, end != start else { return start }
+                    return start + " — " + end
+                } ?? "全部日期").font(.system(size:11)).foregroundStyle(.secondary)
                 Spacer(minLength:4)
                 Button("应用") { apply(scope,anchor,start,end) }.buttonStyle(.borderedProminent)
             }
-        }.padding(16).frame(width:330).environment(\.timeZone,state.engine.calendar.timeZone)
-        .onChange(of:start) { if $0 > end { end = $0 } }
-        .onChange(of:end) { if $0 < start { start = $0 } }
+        }.padding(16).frame(width:330)
+        .environment(\.calendar,state.engine.calendar)
+        .environment(\.timeZone,state.engine.calendar.timeZone)
+        .onChange(of:start) { if state.engine.days(from:$0,to:end) < 0 { end = $0 } }
+        .onChange(of:end) { if state.engine.days(from:start,to:$0) < 0 { start = $0 } }
     }
     private func component(_ part: Calendar.Component) -> Binding<Int> {
         Binding(get:{ state.engine.calendar.component(part,from:anchor) },set:{ value in

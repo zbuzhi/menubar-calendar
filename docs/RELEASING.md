@@ -75,7 +75,7 @@ CALENDAR_SIGN_IDENTITY='Developer ID Application: 你的证书名称' ./scripts/
 
 ## 验收
 
-- `codesign --verify --deep --strict dist/不知时日历.app`。
+- `codesign --verify --deep --strict .build/local-app.noindex/不知时日历.app`。
 - 安装目录与 app 名保持一致，最低 macOS 13，主程序与 Sparkle 均为双架构。
 - 在隔离测试 .app 中检查：合法签名新版本可识别、初始无版本清单正常返回、篡改签名清单被拒绝；不要用真实用户设置域做自动化更新安装实验。
 - 执行 `python3 Tests/check-software-updates.py dist/releases/app-v0.2.0` 可复验上述三种情况及 GitHub 真实更新地址；`python3 -m unittest discover -s Tests -p 'test_release_publisher.py' -v` 校验发布顺序、仅草稿、安装包变化、私有仓库、版本回退和并发保护，测试不访问 GitHub 或上传文件。

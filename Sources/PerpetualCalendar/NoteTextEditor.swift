@@ -201,19 +201,29 @@ struct NoteTextEditor: NSViewRepresentable {
             let selection = view.selectedRange()
             view.string = text
             (view as? GrowingNoteTextView)?.resetContinuation()
-            view.setSelectedRange(NSRange(location:min(selection.location,text.utf16.count),length:0))
+            let source = text as NSString
+            let start = min(selection.location,source.length)
+            let length = min(selection.length,source.length - start)
+            let restored = NSRange(location:start,length:length)
+            if length > 0 { view.setSelectedRange(source.rangeOfComposedCharacterSequences(for:restored)) }
+            else {
+                let caret = start == source.length ? start : source.rangeOfComposedCharacterSequence(at:start).location
+                view.setSelectedRange(NSRange(location:caret,length:0))
+            }
         }
         func requestFocus(_ view: NSTextView) {
             guard parent.focus, !focused else { return }
             DispatchQueue.main.async { [weak self,weak view] in
                 guard let self, self.active, self.parent.focus, !self.focused, let view, let window = view.window else { return }
+                guard window.makeFirstResponder(view) else { return }
                 self.focused = true
                 let caret = min(max(0,self.parent.initialCaretOffset ?? view.string.utf16.count),view.string.utf16.count)
                 view.setSelectedRange(NSRange(location:caret,length:0))
-                window.makeFirstResponder(view)
+                let text = view.string
                 self.parent.activation?.restore()
                 DispatchQueue.main.async { [weak self,weak view] in
-                    guard let self, self.active, let view, view.window?.firstResponder === view else { return }
+                    guard let self, self.active, let view, view.window?.firstResponder === view,
+                          view.string == text, view.selectedRange() == NSRange(location:caret,length:0) else { return }
                     self.parent.activation?.restore()
                 }
             }
