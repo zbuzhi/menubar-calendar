@@ -23,8 +23,12 @@ struct NoteExportOptions: View {
             return parts.count == 3 ? engine.date(parts[0],parts[1],parts[2]) : date
         }
         _format = LocalState(initialValue:format)
-        _start = LocalState(initialValue:initialRange?.start != nil ? parse(initialRange?.start) : allDates ? parse(document.entries.map(\.date).min()) : date)
-        _end = LocalState(initialValue:initialRange?.end != nil ? parse(initialRange?.end) : allDates ? parse(document.entries.map(\.date).max()) : date)
+        let first = initialRange?.start ?? (allDates ? document.entries.lazy.map(\.date).min() : nil)
+        let last = initialRange?.end ?? (allDates ? document.entries.lazy.map(\.date).max() : nil)
+        let endDate = parse(last)
+        // A through-today query with only future notes should open with a valid empty interval.
+        _start = LocalState(initialValue:min(parse(first),endDate))
+        _end = LocalState(initialValue:endDate)
         _allDates = LocalState(initialValue:allDates && initialRange?.start == nil && initialRange?.end == nil)
         _selectedTags = LocalState(initialValue:tagID.map { Set([$0]) } ?? Set(document.tags.map(\.id)))
         _untagged = LocalState(initialValue:tagID == nil)

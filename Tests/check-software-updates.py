@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Real Sparkle checks against an isolated loopback server; never installs updates."""
+"""Check Sparkle with isolated app identities. Only the remote case reads the published feed."""
 import argparse
 import http.server
 import os
@@ -14,8 +14,15 @@ import uuid
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 
-def main(release, remote_expect):
-    app = ROOT/'dist/不知时日历.app'
+CASES = ('available', 'current', 'tampered', 'remote', 'model', 'inline-available', 'inline-current', 'inline-tampered')
+
+
+def main(release, remote_expect, cases=CASES):
+    app = ROOT/'.build/local-app.noindex/不知时日历.app'
+    if not app.is_dir():
+        app = ROOT/'dist/不知时日历.app'
+    if not app.is_dir():
+        raise SystemExit('Build the app first with ./scripts/build-app.sh --app-only')
     info = plistlib.loads((app/'Contents/Info.plist').read_bytes())
     env = dict(os.environ, CLANG_MODULE_CACHE_PATH=str(ROOT/'.build/clang-cache'))
     env['EXPECTED_BUILD'] = info['CFBundleVersion']
@@ -52,8 +59,10 @@ def main(release, remote_expect):
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
-            for case, body in [('available', feed_body), ('current', empty_body), ('tampered', corrupt_body), ('remote', empty_body), ('model', empty_body), ('inline-available', feed_body), ('inline-current', empty_body), ('inline-tampered', corrupt_body)]:
-                Handler.body = body
+            feeds = {'available': feed_body, 'tampered': corrupt_body}
+            for case in dict.fromkeys(cases):
+                Handler.body = feeds.get(case.removeprefix('inline-'), empty_body)
+                print('Running ' + case, flush=True)
                 test_app = tmp/f'{case}.app'
                 macos = test_app/'Contents/MacOS'
                 macos.mkdir(parents=True)
@@ -78,5 +87,6 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('release', type=pathlib.Path)
     parser.add_argument('--remote-expect', choices=['available', 'current'], default='available')
+    parser.add_argument('--case', choices=CASES, action='append', help='Only run this case. Repeat for multiple cases.')
     args = parser.parse_args()
-    main(args.release.resolve(), args.remote_expect)
+    main(args.release.resolve(), args.remote_expect, args.case or CASES)

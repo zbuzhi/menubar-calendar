@@ -17,6 +17,17 @@ open .build/local-app.noindex/不知时日历.app
 
 第一次运行后，在顶部菜单栏点击日期。也可按 **Control + Option + Space** 展开或收起。应用不出现在 Dock 中，右键菜单栏入口可以复制时间、打开设置或退出。
 
+### 更新本机已安装的应用
+
+在项目根目录完成测试后运行以下命令。只构建双架构应用，保留现有发行目录。
+
+```sh
+./scripts/build-app.sh --app-only
+swift scripts/install-local.swift
+```
+
+安装脚本仅更新 `/Applications/不知时日历.app`。它先核对应用标识、构建号、签名和架构，再将原应用压缩并校验，成功后原子替换 `.build/local-app.noindex/previous.zip`。相同应用包跳过安装，保留进程和已有备份。原先运行的日历会正常退出，保存草稿，原位替换后重开。原先未运行的应用保持关闭。脚本不读写个人小记和偏好文件。
+
 开发时：
 
 ```sh
@@ -102,6 +113,7 @@ python3 scripts/build-icon.py .build/static-brand.app --static-only
 ## 已实现
 
 - 中国农历、闰月、干支年与生肖、可选干支月日、常见公历/农历节日、二十四节气。
+- 节日名称查询与月历使用同一张节日表。公历节日直接按月日定位，农历节日复用月份反查并排除闰月，除夕取春节前一天。查询腊八节时核对相邻两个农历年的腊月初八，按公历年份筛选。查询结果可为空或有两个日期，只有唯一结果允许回车直接前往。
 - 1901—2100 年日期查询、年月跳转、周一起始/周日起始、年度缩略图。
 - 中国大陆放假/补班标记、假期倒计时与按年缓存更新；未发布年份明确显示未知。
 - 十二星座独立绘制图形，4—16 pt 滑杆、文字/图标/隐藏，星座与节气图标左右顺序可换。
@@ -116,6 +128,7 @@ python3 scripts/build-icon.py .build/static-brand.app --static-only
 - 菜单栏/底部时钟/默认复制格式独立配置：字段拖动排序、编辑/删除、自定义连接符、预设与实时预览。
 - 跟随系统/浅色/深色，液态玻璃/磨砂/纯色，背景衬底滑杆、节气主题色、紧凑/舒适模式。
 - 固定弹窗、登录时启动、休眠唤醒与跨日刷新。
+- 设置按外观、日历、时间、通用、更新分类。外观支持字体加粗，macOS 26 起可切换原生玻璃风格并调节主题染色。底部时钟默认显示时分秒和小字时辰，秒数使用平滑滚动过渡，并遵循系统减少动态效果设置。
 
 ## 日期模板
 
@@ -135,13 +148,40 @@ python3 scripts/build-icon.py .build/static-brand.app --static-only
 ## 历法口径与数据限制
 
 - 农历与时钟统一采用 `Asia/Shanghai`（北京时间），由 Foundation 中国历法计算农历。农历干支年于正月初一切换；干支月按节令交节换月，干支日按北京时间零点换日。
+- 农历反查使用正月初一所在的公历年标识农历年，逐月读取系统月界，按公历支持范围裁剪首尾可选日。仅在系统返回第 0 日时，将该日认作初一并校正该农历月的后续日序。月界回归参照香港天文台 [2057 年历](https://www.hko.gov.hk/tc/gts/time/calendar/pdf/files/2057.pdf) 与 [2097 年历](https://www.hko.gov.hk/tc/gts/time/calendar/pdf/files/2097.pdf)。
 - 传统时辰按 96 刻制：一刻 15 分钟，每个时辰从“初刻”到“七刻”。例如 15:45 为申时三刻；23:00 为子时初刻。不模拟古代不同朝代的百刻制，不做真太阳时校正。
 - 星座采用常见固定月日边界，属于日期标签，不用于精确占星星盘。
-- 节气通过太阳视黄经低阶模型求解。节气“第几天”从交节所在北京时间日期起算，交节时刻有分钟级误差，不作为精密天文预报。
-- 月相采用平均朔望月模型，仅作示意，不能保证精确朔望时刻。
+- 1900 至 2101 年的节气使用离线星历预计算，含支持年份两端的相邻年。节气天数、数九和三伏按交节所在自然日起算。干支月按实际交节瞬间切换。界面与日历文件中的时刻取最接近的分钟，临近午夜时保留交节当天的 23:59，避免显示成次日。
+- 节气总览复用月历的 `SolarTerms.events` 和 `surrounding`。以选中日期的公历年打开，每行两项。小寒前仍属于上一年冬至，按完整交节日期定位，避免同名节气跨年误选。短窗口滚动到选中行，切年和复制保持原日期。
+- 数九沿用同一冬至日期，按北京时间自然日计算。冬至为一九第 1 天，第 81 天为九九第 9 天。月历只标每九首日，详情与 `{winterNine}` 显示每日进度。参见[中国气象报的数九说明](https://www.cma.gov.cn/ztbd/2023zt/jq/xz/202312/P020231222555038124257.pdf#page=1)。
+- 三伏使用同一套节气和干支纪日。从夏至当天起数第三、第四个庚日进入初伏、中伏，从立秋当天起数第一个庚日进入末伏。初伏与末伏各 10 天，中伏 10 或 20 天。详情与 `{sanFu}` 显示每日进度。参见[三伏起止日期的计算规则](https://kjj.yingkou.gov.cn/008/20240704/831c2a81-183e-477d-b2c4-a8ce737d3493.html)和[立秋恰逢庚日的说明](https://www.xinhuanet.com/politics/2023-08/20/c_1129812382.htm)。
+- 日期对比统计较早日期之后至较晚日期当日的工作日。日期推算从选中日期按指定方向计数，默认排除起点，推算 0 天始终返回原日期。工作日计算优先采用假期和补班记录，对比按从早到晚的顺序指出第一个缺失的年份，复制保留日期差及缺失说明。推算和查找按推算方向检查，缺少年度数据时禁用确认。结束年过远的对比不自动请求中间年份。
+- 工作日推算超过 90 天时，在一年内最多跳过剩余目标数减一的自然日，使用同一套区间计数，遇时制切换回退逐日推算。日期搜索仅在校验通过时计算时令、节日等候选，长粘贴先去首尾空白，再按既有日期输入上限（48 个 UTF-8 字节）判断，绝不截取前缀作为日期。
+- 年度导出根据正在浏览的总览行生成 `.ics`。按 [RFC 5545 的事件日期规则](https://www.rfc-editor.org/rfc/rfc5545.html#section-3.6.1) 使用自然日和不包含的结束日。标识按类别与年份、段号或日期固定。文本[转义](https://www.rfc-editor.org/rfc/rfc5545.html#section-3.3.11)后按 UTF-8 的[内容行规则](https://www.rfc-editor.org/rfc/rfc5545.html#section-3.1)折行，含续行空格每行最多 75 字节。只写本机选定的文件，日程标为有空，不附加提醒。
+- 月相按新月、上弦月、满月和下弦月的时刻所在自然日标注，其余日期按月相所在阶段命名。小窗从所选日开始列四次主月相，包含已经发生在所选日的事件。月龄从上一次新月计算，月面和亮面比例取所选日中午 12 点，忽略观测位置、月食和地形遮挡。若新月发生在当晚，正午月龄仍属于上一轮。
 - ISO 周数使用 ISO 周所属年份，避免元旦附近把上一年的第 53 周标成当年第 53 周。另提供包含元旦的一周为第 1 周的规则。
-- 放假数据内置 2026 年兜底，展开日历或切换年份时按需联网更新并缓存；未知年份不臆测补班或假期。2026 年内置数据依据：[国办发明电〔2025〕7号](https://www.beijing.gov.cn/zhengce/zhengcefagui/202511/t20251104_4258873.html)。
+- 放假调休内置 [2026 年安排](https://www.beijing.gov.cn/zhengce/zhengcefagui/202511/t20251104_4258873.html)与 [2027 年安排](https://gaj.wuhan.gov.cn/jmzx/gwyxx/202611/t20261106_2875651.html)。后者另对照[中国政府网假期表](https://english.www.gov.cn/policies/latestreleases/202611/06/content_WS6aed74dcc6d00ca5f9a0e22e.html)，7 段放假合计 29 天（含周末），5 天补班。打开日历和切年时按需更新，完整数据只覆盖对应年份。空记录、部分旧缓存与缺年索引不会抹掉内置表。假期合计只统计列出的假期，普通周末不单列。
 - 背景滑杆调整内容衬底浓度，不承诺修改原生玻璃折射或任意模糊半径。辅助功能降低透明度时自动使用实色。
+
+### 节气和月相的复核与更新
+
+开发工具用 [Skyfield](https://rhodesmill.org/skyfield/planets.html) 和 [JPL DE440s 星历](https://ssd.jpl.nasa.gov/ftp/eph/planets/bsp/de440s.bsp) 求太阳视黄经每越过 15 度的时刻，生成 `Sources/CalendarCore/SolarTermEphemeris.swift`。应用内置计算所需的小型数据表，编译和运行均无需 Python、星历文件或联网。月历、节气总览、时令、跳转和导出共用同一组数据。
+
+月相使用同一套星历和时标。按[日月视黄经差](https://rhodesmill.org/skyfield/almanac.html#phases-of-the-moon)经过 0°、90°、180°、270° 的时刻，生成 `Sources/CalendarCore/MoonEphemeris.swift`。每个节点保留时间戳和角速度，节点间用三次 Hermite 插值估算角度，再换算月面亮区比例。默认按发生日显示，时刻取最近一分钟，若跨日则保留实际日期的最后一分钟。本机对照 1901—2100 年 73,049 个正午的直接星历计算，亮面比例最大偏差约 0.4 个百分点。可查阅[香港天文台月相资料](https://www.hko.gov.hk/tc/gts/astronomy/Moon_Phase.htm)和[美国海军天文台时刻表](https://aa.usno.navy.mil/data/MoonPhases)。
+
+1972 至 2026 年采用 UTC。更早及未来年份按 [Skyfield 内置时标](https://rhodesmill.org/skyfield/time.html) 中的 UT1 换算，展示时使用应用原有的 `Asia/Shanghai` 历史时区。实际地球自转及未来闰秒无法预知，接近午夜的远期节气可能有一天差别。例如 2084 年春分本版估算在 3 月 20 日零点后约半分钟，与[香港天文台 2084 年历](https://www.hko.gov.hk/tc/gts/time/calendar/pdf/files/2084.pdf)列出的 19 日不同。历史日期也可能因历书取整不同而有差别，如本版 1979 年大寒在 1 月 20 日 23:59 末段，[当年年历](https://www.hko.gov.hk/tc/gts/time/calendar/pdf/files/1979.pdf)列为 21 日。1951 年冬至则与[当年年历](https://www.hko.gov.hk/tc/gts/time/calendar/pdf/files/1951.pdf)的 12 月 23 日一致。
+
+如需重新核对，使用装有 `skyfield==1.55` 的独立 Python 环境，指定已下载的原始 DE440s 文件。脚本先检查文件摘要，`--check` 只比对输出。更新星历、时标或已知闰秒范围时，复核跨日差异后再去掉 `--check` 生成新表。
+
+```sh
+python3 scripts/generate-ephemeris.py /path/to/de440s.bsp --check
+# 仅检查月相时，可以单独生成对应的比对数据
+python3 scripts/generate-ephemeris.py /path/to/de440s.bsp --only moon --check
+./scripts/check.sh --verify-moon
+python3 Tests/check-interface.py --verify-moon
+./scripts/check.sh --verify-solar-terms --verify-season-schedules --verify-calendar-export
+python3 Tests/check-interface.py --verify-solar-terms
+```
 
 ## 数据与隐私
 
@@ -149,13 +189,7 @@ python3 scripts/build-icon.py .build/static-brand.app --static-only
 
 ## 校验
 
-提供无第三方依赖的检查程序，兼容未安装 XCTest 的 Command Line Tools 环境：
-
-```sh
-swift run --disable-sandbox CalendarCoreChecks
-```
-
-18 组检查覆盖 GitHub 共享索引、ETag 304、版本升级、SHA-256 校验、年度数据解码、异常日期、并发去重、未发布年份跨重启缓存、过期失败保留与退避、窄屏上下布局，以及农历春节换年、闰月、六行月历、星座边界、闰年与农历年长度、跨年 ISO 周、传统时辰刻、日期模板与可选段、节气日期、假期覆盖周末与未知年份、月相范围。
+核心检查不依赖 XCTest，可在仅安装 Command Line Tools 的环境运行。覆盖历法、时令、工作日、假期数据、日期输入与显示、小记、年度日程导出及窗口布局。改动期间只运行受影响的组，所有改动就绪后再统一回归。命令见下方[定向检查与完整回归](#定向检查与完整回归)。
 
 ## 项目结构
 
@@ -169,8 +203,7 @@ swift run --disable-sandbox CalendarCoreChecks
 ### 本地检查与布局预览
 
 ```sh
-./scripts/check.sh
-# 用开发构建渲染应用自己的界面（不是桌面截图），输出浅色/深色月历、设置、格式编辑器与并排设置：
+# 用开发构建渲染应用内的浅色与深色月历、设置、格式编辑器与并排设置
 swift run --disable-sandbox -c debug PerpetualCalendar --render-preview "$PWD/output/previews"
 # 需要 release 优化级别的布局预览时，显式包含开发截图工具：
 swift run --disable-sandbox -c release -Xswiftc -DCALENDAR_PREVIEWS PerpetualCalendar --render-preview "$PWD/output/previews-release"
@@ -192,15 +225,54 @@ python3 scripts/render-readme-media.py
 
 输出为 `docs/assets/hero.png` 与 `docs/assets/demo.gif`，中间帧存放于 `.build/readme-frames/`。脚本会编译独立的演示程序，展示日期悬停、主题色、深浅主题与显示开关。若只重新压缩现有帧，可添加 `--skip-render`。
 
-## 界面与更新检查
+## 定向检查与完整回归
+
+`--list` 列出可选组。按改动范围选择一组或多组，重复名称只执行一次，按首次出现顺序运行。参数有误会在开始任何场景之前退出。界面组使用同一份优化构建，各自启动独立进程。
 
 ```sh
-python3 Tests/check-interface.py
-# 单独验证触摸板切月、回弹、惯性隔离、跨年边界与减少动态效果：
-python3 Tests/check-interface.py --verify-month-paging
-python3 Tests/check-software-updates.py <包含已签名 appcast.xml 的发布目录>
+./scripts/check.sh --list
+python3 Tests/check-interface.py --list
+
+# 改动数九、三伏日期
+./scripts/check.sh --verify-season-schedules --verify-season-days --verify-season-span
+python3 Tests/check-interface.py --verify-season-endpoints --verify-season-days --verify-season-span
+
+# 改动菜单栏数九与三伏样式
+./scripts/check.sh --verify-season-menu
+python3 Tests/check-interface.py --verify-season-menu
+
+# 改动月历、年历与日期详情的前景色
+./scripts/check.sh --verify-calendar-colors
+python3 Tests/check-interface.py --verify-calendar-colors
+
+# 总览之间切换时的窗口和焦点，单个总览仍用对应专项
+python3 Tests/check-interface.py --verify-overviews
+
+# 改动假期起止日和补班的输入查询
+./scripts/check.sh --verify-holiday-input
+python3 Tests/check-interface.py --verify-holiday-input
+
+# 改动放假倒计时与补班入口
+./scripts/check.sh --verify-break-countdown
+python3 Tests/check-interface.py --verify-holiday-plan
+
+# 只改了假期总览的点击区域
+python3 Tests/check-interface.py --verify-holiday-endpoints
+
+# 只检查两个软件更新场景
+python3 Tests/check-software-updates.py dist/releases/app-v0.3.0 --case available --case inline-current
 ```
 
-界面检查使用独立应用偏好域，通过系统应用启动流程取得正常窗口焦点；测试窗口与正式小记窗口一样保持失焦显示，追加编辑和切月检查等待实际界面状态完成。检查使用优化并去符号后的代码，失败时仍报告源码位置，并通过显式成功文件判断整套流程完成，避免把启动命令成功当作检查通过。覆盖菜单栏开关、设置入口与旧设置兼容；更新检查覆盖页内加载、结果与签名错误，不安装更新。
+全部改动完成后，不传分组参数进行完整回归。更新检查需将示例目录替换为对应构建号且含已签名 `appcast.xml` 的目录。
 
-设置按外观、日历、时间、通用、更新分类。外观支持字体加粗；macOS 26 起可切换原生玻璃风格并调节主题染色。底部时钟默认显示时分秒和小字时辰，秒数使用平滑滚动过渡，并遵循系统减少动态效果设置。
+```sh
+./scripts/check.sh
+python3 Tests/check-interface.py
+./scripts/check-note-editor.sh
+python3 -m unittest discover -s Tests -p 'test_*.py'
+python3 Tests/check-software-updates.py dist/releases/app-v0.3.0
+```
+
+界面检查使用独立偏好域，通过正常启动流程获取窗口焦点，等待实际界面变化。无参数时按主界面、总览浮层、便捷功能、小记窗口交接分四个进程执行。检查失败时保留源码位置，只有独立进程明确写入成功标志才算通过。
+
+更新检查优先读取 `./scripts/build-app.sh --app-only` 生成的本地应用，兼容原有 `dist` 构建目录。`--case` 可重复指定，通过 `--help` 查看全部场景。仅 `remote` 读取公开更新源，其余在本机运行。检查过程不会安装更新或发布版本。

@@ -80,17 +80,23 @@ struct NoteEditingBoundary: NSViewRepresentable {
         weak var view: NSView?
         var monitor: Any?
         func start() {
-            monitor = NSEvent.addLocalMonitorForEvents(matching:[.leftMouseUp,.rightMouseDown]) { [weak self] event in
+            monitor = NSEvent.addLocalMonitorForEvents(matching:[.leftMouseDown,.leftMouseUp,.rightMouseDown]) { [weak self] event in
                 guard let viewport = self?.view, let window = viewport.window,
                       event.window === window,
-                      let text = window.firstResponder as? GrowingNoteTextView else { return event }
+                      let text = window.firstResponder as? GrowingNoteTextView,
+                      event.type != .leftMouseDown || text.hasMarkedText() else { return event }
                 var active = text.convert(text.bounds.intersection(text.visibleRect),to:nil).intersection(viewport.convert(viewport.bounds,to:nil))
                 var ancestor = text.superview
                 while let view = ancestor {
                     active = active.intersection(view.convert(view.bounds,to:nil))
                     ancestor = view.superview
                 }
-                if !active.contains(event.locationInWindow) { window.makeFirstResponder(nil) }
+                if !active.contains(event.locationInWindow) {
+                    // Commit composition before AppKit handles the click. Keep the hit target
+                    // mounted until mouse-up so a click on another control still reaches it.
+                    if event.type == .leftMouseDown { text.commitText() }
+                    else { window.makeFirstResponder(nil) }
+                }
                 return event
             }
         }
@@ -224,7 +230,8 @@ struct NoteRowSettings: NSViewRepresentable {
             tagItem.submenu = tagMenu; menu.addItem(tagItem); menu.addItem(.separator())
             let moveItem = NSMenuItem(title:"移到日期",action:nil,keyEquivalent:"")
             let moveMenu = NSMenu()
-            for (title,selector) in [("今天",#selector(moveToday)),("明天",#selector(moveTomorrow)),("顺延一天",#selector(moveNextDay)),("选择日期…",#selector(moveCustom))] {
+            for (title,selector) in [("今天",#selector(moveToday)),("明天",#selector(moveTomorrow)),("顺延一天",#selector(moveNextDay)),
+                                     ("顺延到下一工作日",#selector(moveNextWorkday)),("选择日期…",#selector(moveCustom))] {
                 let item = NSMenuItem(title:title,action:selector,keyEquivalent:""); item.target = self; moveMenu.addItem(item)
             }
             moveItem.submenu = moveMenu; menu.addItem(moveItem)
@@ -245,6 +252,7 @@ struct NoteRowSettings: NSViewRepresentable {
         @objc func moveToday() { configuration?.reschedule(.today) }
         @objc func moveTomorrow() { configuration?.reschedule(.tomorrow) }
         @objc func moveNextDay() { configuration?.reschedule(.nextDay) }
+        @objc func moveNextWorkday() { configuration?.reschedule(.nextWorkday) }
         @objc func moveCustom() { configuration?.reschedule(.custom) }
     }
 }

@@ -35,7 +35,6 @@ import SwiftUI
             }
         }
         if panel.contentView == nil || !state.isShowingNote(on:date) {
-            saveEditor()
             panel.makeFirstResponder(nil)
             state.updateDisplayedNoteDay(nil)
             let host = NoteHostingView(rootView:NoteEditor(date:date,fitsWindow:true).ignoresSafeArea().environmentObject(state))
@@ -101,10 +100,11 @@ import SwiftUI
             state.setNoteWindowOrigin(panel.frame.origin)
         }
     }
-    private func saveEditor() {
-        guard let draft = state.activeNoteDraft, draft.editorWindow === panel else { return }
-        draft.save()
+    @discardableResult private func saveEditor() -> Bool {
+        guard let draft = state.activeNoteDraft, draft.editorWindow === panel else { return true }
+        return draft.save()
     }
+    func windowShouldClose(_ sender: NSWindow) -> Bool { saveEditor() }
     func windowDidResignKey(_ notification: Notification) { saveEditor() }
     func windowDidMove(_ notification: Notification) {
         if let calendarWindow { updateAnchor(near:calendarWindow) }
@@ -114,7 +114,6 @@ import SwiftUI
     }
     func hide() {
         holdsPositionForCalendar = false
-        saveEditor()
         panel.makeFirstResponder(nil)
         anchorPanel?.orderOut(nil)
         panel.orderOut(nil); panel.contentView = nil
@@ -196,27 +195,6 @@ import SwiftUI
     }
     func windowDidEndLiveResize(_ notification: Notification) { if let size = panel.contentView?.bounds.size { state.setNoteEditorSize(size) } }
     func windowWillClose(_ notification: Notification) { state.noteEditorDate = nil }
-}
-
-@MainActor enum NoteSaveDialog {
-    private(set) static var isPresenting = false
-    /// Calendar panels use status-bar level. A normal-level modal save dialog would be hidden behind them.
-    static func prepare(_ panel: NSSavePanel,near owner: NSWindow?) {
-        panel.level = NSWindow.Level(rawValue:NSWindow.Level.statusBar.rawValue + 2)
-        let visible = (owner?.screen ?? NSScreen.main)?.visibleFrame ?? NSRect(x:0,y:0,width:1000,height:800)
-        panel.setContentSize(NSSize(width:min(640,visible.width - 24),height:min(430,visible.height - 24)))
-        panel.setFrameOrigin(NSPoint(x:visible.midX - panel.frame.width / 2,y:visible.midY - panel.frame.height / 2))
-    }
-    static func run(_ panel: NSSavePanel,near requestedOwner: NSWindow? = nil) -> NSApplication.ModalResponse {
-        isPresenting = true
-        defer { isPresenting = false }
-        let owner = requestedOwner ?? NSApp.keyWindow
-        owner?.makeFirstResponder(nil)
-        prepare(panel,near:owner)
-        NSApp.activate(ignoringOtherApps:true)
-        panel.makeKeyAndOrderFront(nil)
-        return panel.runModal()
-    }
 }
 
 private final class NoteAnchorShape: NSView {

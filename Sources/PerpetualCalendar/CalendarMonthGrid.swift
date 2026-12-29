@@ -9,6 +9,7 @@ struct CalendarMonthGrid: View {
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.colorScheme) private var scheme
+    private var accentInk: Color { state.calendarInk(scheme:scheme) }
     private var restInk: Color { state.calendarInk("rose",scheme:scheme) }
     private var workInk: Color { state.calendarInk("orange",scheme:scheme) }
     private var needsTextBacking: Bool { state.preferences.material != "solid" && !reduceTransparency && contrast != .increased }
@@ -31,7 +32,8 @@ struct CalendarMonthGrid: View {
                 let layout = state.weekLayout(week)
                 HStack(spacing:2) {
                     ForEach(week,id:\.self) { date in
-                        dayCell(date,icons:layout.icons,secondaryLabels:layout.secondaryLabels,height:layout.height,tracksHover:tracksHover)
+                        dayCell(date,icons:layout.icons,secondaryLabels:layout.secondaryLabels,
+                                seasonLine:layout.seasonLine,height:layout.height,tracksHover:tracksHover)
                     }
                 }
             }
@@ -39,38 +41,50 @@ struct CalendarMonthGrid: View {
         .coordinateSpace(name:"month-grid")
         .backgroundPreferenceValue(DayCellFrames.self) { frames in
             if tracksHover {
-                JellyHoverLayer(frames:Array(frames.values),color:NSColor(state.accent),mode:reduceMotion ? "off" : state.preferences.motion)
+                JellyHoverLayer(frames:Array(frames.values),color:NSColor(accentInk),mode:reduceMotion ? "off" : state.preferences.motion)
                     .accessibilityHidden(true)
             }
         }
     }
-    private func dayCell(_ date: Date, icons: Bool, secondaryLabels: Bool, height: CGFloat, tracksHover: Bool) -> some View {
+    private func dayCell(_ date: Date, icons: Bool, secondaryLabels: Bool, seasonLine: Bool,
+                         height: CGFloat, tracksHover: Bool) -> some View {
         let e = state.engine, p = state.preferences
         let key = e.key(date), selected = e.calendar.isDate(date,inSameDayAs:state.selected)
         let currentMonth = e.calendar.isDate(date,equalTo:month,toGranularity:.month)
         let term = SolarTerms.on(date,engine:e)
         let lunar = e.lunar(date), zodiac = e.zodiac(date)
-        let festival = p.festivals ? e.festival(date) : nil
-        let holiday = p.holidays ? state.holidays.status(date,engine:e) : nil
+        let names = state.dayNames(date,lunar:lunar,term:term)
+        let holiday = p.holidays ? state.holidays.entries[key] : nil
         let today = e.calendar.isDate(date,inSameDayAs:state.currentDay)
         let supported = CalendarEngine.supportedYears.contains(e.calendar.component(.year,from:date))
         let rest = holiday.map { $0.status == .rest } ?? e.calendar.isDateInWeekend(date)
         let note = state.hasNotes(on:key)
-        let subtitle = festival ?? term?.name ?? (p.lunar ? lunar.short : nil)
-        let details = [e.format(date,"yyyy年M月d日 EEEE"), "农历\(lunar.monthName)\(lunar.dayName)", zodiac.name,
-                       festival, term?.name, holiday?.name, today ? "今天" : nil, note ? "有小记" : nil].compactMap { $0 }
+        let season = state.seasonalDay(on:date)
+        let start = season?.day == 1 ? season?.name : nil
+        let special = (names + [seasonLine ? nil : start].compactMap { $0 }).joined(separator:"·")
+        let isLabelled = !special.isEmpty || start != nil
+        let adjacent = !selected && !today && !currentMonth
+        let emphasis = adjacent && contrast != .increased ? 0.64 : 1.0
+        let subtitle = special.isEmpty ? (p.lunar ? lunar.short : nil) : special
+        let details = [e.dayTitle(date), "农历\(lunar.monthName)\(lunar.dayName)", zodiac.name,
+                       names.isEmpty ? nil : names.joined(separator:"，"), season.map { $0.title + "（" + $0.interval + "）" },
+                       holiday?.name, today ? "今天" : nil, note ? "有小记" : nil].compactMap { $0 }
         return Button { state.select(date) } label: {
             VStack(spacing:3) {
                 Text(String(e.calendar.component(.day,from:date)))
                     .font(.system(size:CalendarMetrics.dateFontSize,weight:state.textWeight(selected || today ? .semibold : .medium)))
                     .foregroundStyle(selected ? .white : rest ? restInk : .primary)
+                    .opacity(emphasis)
                 if secondaryLabels {
-                    Text(subtitle ?? " ")
-                        .font(.system(size:9)).lineLimit(1).minimumScaleFactor(0.7)
-                        .foregroundStyle(selected ? .white.opacity(0.9) : festival != nil || term != nil ? state.accent : .secondary)
+                    VStack(spacing:1) {
+                        Text(subtitle ?? " ")
+                        if seasonLine { Text(start ?? " ") }
+                    }.font(.system(size:9)).lineLimit(1).minimumScaleFactor(0.7)
+                        .foregroundStyle(selected ? .white : isLabelled ? accentInk : SettingsPalette(scheme).secondary)
+                        .opacity(isLabelled ? 1 : emphasis)
                         .padding(.horizontal,2)
                         .background {
-                            if needsTextBacking && !selected && (festival != nil || term != nil) {
+                            if needsTextBacking && !selected && isLabelled {
                                 RoundedRectangle(cornerRadius:3).fill(SettingsPalette(scheme).backing)
                             }
                         }
@@ -79,12 +93,12 @@ struct CalendarMonthGrid: View {
                     HStack(spacing:7) {
                         if p.zodiacLeft { zodiacItem(zodiac,selected:selected); termItem(term,selected:selected) }
                         else { termItem(term,selected:selected); zodiacItem(zodiac,selected:selected) }
-                    }.frame(height:max(9,state.effectiveIconSize))
+                    }.frame(height:max(9,state.effectiveIconSize)).opacity(emphasis)
                 }
             }
             .frame(maxWidth:.infinity).frame(height:height)
             .background { if selected { RoundedRectangle(cornerRadius:10).fill(state.selectionColor) } }
-            .overlay { if today && !selected { RoundedRectangle(cornerRadius:10).strokeBorder(state.accent.opacity(0.6),lineWidth:1) } }
+            .overlay { if today && !selected { RoundedRectangle(cornerRadius:10).strokeBorder(accentInk.opacity(0.6),lineWidth:1) } }
             .overlay(alignment:.topTrailing) {
                 if let holiday {
                     Text(holiday.status.rawValue).font(.system(size:7,weight:.semibold))
@@ -100,9 +114,8 @@ struct CalendarMonthGrid: View {
                 }
             }
             .overlay(alignment:.bottomTrailing) {
-                if note { Circle().fill(selected ? .white : state.accent).frame(width:4,height:4).padding(4) }
+                if note { Circle().fill(selected ? .white : accentInk).frame(width:4,height:4).padding(4) }
             }
-            .opacity(selected || today || currentMonth ? 1 : 0.55)
             .contentShape(RoundedRectangle(cornerRadius:10))
         }.buttonStyle(.plain).disabled(!supported)
         .background {
@@ -130,7 +143,7 @@ struct CalendarMonthGrid: View {
     }
     @ViewBuilder private func termItem(_ term: SolarTerm?, selected: Bool) -> some View {
         if state.preferences.termIcons, let term {
-            Image(systemName:termSymbol(term.index)).font(.system(size:state.effectiveIconSize - 1)).foregroundStyle(selected ? .white : state.accent.opacity(0.8))
+            Image(systemName:termSymbol(term.index)).font(.system(size:state.effectiveIconSize - 1)).foregroundStyle(selected ? .white : accentInk.opacity(0.8))
                 .animation(reduceMotion ? nil : .interactiveSpring(response:0.18,dampingFraction:0.88),value:state.effectiveIconSize)
         }
     }
@@ -148,7 +161,6 @@ struct CalendarDayActions: View {
         Button("与另一日期比较") { state.showComparison(from:date) }
         Button("添加 / 编辑当天小记") {
             state.select(date)
-            state.preferences.showNotes = true
             state.noteEditorDate = date
         }
     }

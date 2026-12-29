@@ -280,6 +280,7 @@ struct NoteRow: View {
             Button("今天") { reschedule(.today) }
             Button("明天") { reschedule(.tomorrow) }
             Button("顺延一天") { reschedule(.nextDay) }
+            Button("顺延到下一工作日") { reschedule(.nextWorkday) }
             Button("选择日期…") { reschedule(.custom) }
         }
         Divider()

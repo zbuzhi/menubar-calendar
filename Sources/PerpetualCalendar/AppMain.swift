@@ -28,6 +28,7 @@ final class TransparentHostingView<Content: View>: NSHostingView<Content> {
     var globalClickMonitor: Any?
     var layoutPending = false
     private var panelAnchor: NSRect?
+    private var openedOverFocusedNote = false
     private(set) var timer: Timer?
     var workspaceObserver: NSObjectProtocol?
     var dateObserver: NSObjectProtocol?
@@ -53,6 +54,8 @@ final class TransparentHostingView<Content: View>: NSHostingView<Content> {
         state.calendarVisible = false
         panel = CalendarPanel(contentRect:NSRect(x:0,y:0,width:420,height:700),styleMask:[.borderless,.nonactivatingPanel],backing:.buffered,defer:false)
         panel.title = AppBrand.name
+        // An in-flight panel animation can release keyboard focus after a quick return to the note.
+        panel.animationBehavior = .none
         panel.isReleasedWhenClosed = false
         panel.isOpaque = false
         panel.backgroundColor = .clear
@@ -153,7 +156,7 @@ final class TransparentHostingView<Content: View>: NSHostingView<Content> {
         return window.convertToScreen(button.convert(button.bounds,to:nil))
     }
     func handleOutsideClick(at point: NSPoint) {
-        guard !NoteSaveDialog.isPresenting else { return }
+        guard !AppFileDialog.isPresenting else { return }
         // The status-item action handles this click on mouse-up. Closing here
         // on mouse-down would make that action reopen the panel.
         guard statusItemFrame?.contains(point) != true else { return }
@@ -169,14 +172,17 @@ final class TransparentHostingView<Content: View>: NSHostingView<Content> {
     }
     func togglePopover() { if panel.isVisible { hidePanel(returnToSourceNote:true) } else { showPopover() } }
     func showPopover(fromNote: Bool = false) {
+        if !panel.isVisible { openedOverFocusedNote = noteWindow?.panel.isKeyWindow == true }
         if fromNote || !panel.isVisible { noteWindow?.holdsPositionForCalendar = fromNote }
         if !state.calendarVisible { state.calendarVisible = true }
         updateStatus()
         state.refreshHolidays()
         layoutPanel()
+        // Place the adjacent note and its child window before handing keyboard focus to the calendar.
+        panel.orderFront(nil)
+        noteWindow?.calendarFrameChanged(panel)
         panel.makeKeyAndOrderFront(nil)
         scheduleStatusTimer()
-        noteWindow?.calendarFrameChanged(panel)
     }
     func syncNoteWindow() {
         if let date = state.noteEditorDate {
@@ -185,18 +191,21 @@ final class TransparentHostingView<Content: View>: NSHostingView<Content> {
         } else { noteWindow?.hide() }
     }
     func hidePanel(returnToSourceNote: Bool = false) {
-        let sourceNote = returnToSourceNote && noteWindow?.holdsPositionForCalendar == true ? noteWindow : nil
+        let fromNote = noteWindow?.holdsPositionForCalendar == true || (state.notePinned && openedOverFocusedNote)
+        let returning = returnToSourceNote && fromNote && noteWindow?.panel.isVisible == true
+        openedOverFocusedNote = false
         noteWindow?.holdsPositionForCalendar = false
         if state.notePinned { state.activeNoteDraft?.save() }
+        // Transfer focus between nonactivating panels before ordering out the key window.
+        // Otherwise AppKit can restore the previous app's focus after the note becomes key.
+        if returning { noteWindow?.panel.makeKeyAndOrderFront(nil) }
         panel.orderOut(nil)
         scheduleStatusTimer()
         state.calendarVisible = false
         state.calendarSession = UUID()
         noteWindow?.updateAnchor(near:panel)
         state.settingsPresented = false
-        if let sourceNote, sourceNote.panel.isVisible {
-            sourceNote.panel.makeKeyAndOrderFront(nil)
-        } else if !state.notePinned { state.noteEditorDate = nil }
+        if !returning && !state.notePinned { state.noteEditorDate = nil }
     }
     func toggleSettings() {
         state.settingsPresented.toggle()
@@ -289,7 +298,7 @@ final class TransparentHostingView<Content: View>: NSHostingView<Content> {
     @objc func checkSoftwareUpdates() { state.openSettings(tab:"updates"); state.softwareUpdater.check() }
     @objc func copyCurrent() { state.copy(state.preferences.menuTemplate) }
     @objc func copyStandard() { state.copy(state.preferences.copyTemplate) }
-    @objc func quit() { state.activeNoteDraft?.save(); NSApp.terminate(nil) }
+    @objc func quit() { NSApp.terminate(nil) }
     private var focusedNoteDraft: NoteDraft? {
         guard let draft = state.activeNoteDraft, let window = draft.editorWindow,
               window.isVisible, window === NSApp.keyWindow else { return nil }
@@ -346,13 +355,27 @@ final class TransparentHostingView<Content: View>: NSHostingView<Content> {
             guard let self else { return event }
             if let text = event.window?.firstResponder as? GrowingNoteTextView, text.handleMarkdownKey(event) { return nil }
             guard self.panel.isVisible, event.window === self.panel else { return event }
+            // Events directed to the popover have already passed through. Prevent arrow
+            // keys from editing the date picker or paging in the window underneath.
+            if self.state.calendarDetail != nil {
+                if (123...126).contains(event.keyCode) { return nil }
+                guard event.keyCode == 53 else { return event }
+                self.state.calendarDetail = nil
+                return nil
+            }
             if let responder = self.panel.firstResponder, responder is NSTextView { return event }
             if event.keyCode == 53 {
                 if self.state.settingsPresented { self.state.settingsPresented = false } else { self.hidePanel(returnToSourceNote:true) }
                 return nil
             }
+            // Date picker arrows move between segments, not between calendar pages.
+            if self.state.settingsPresented || self.panel.firstResponder is NSDatePicker { return event }
             let modifiers = event.modifierFlags.intersection([.command,.control,.option,.shift])
-            if self.state.settingsPresented || !modifiers.isEmpty { return event }
+            if modifiers == .command, event.charactersIgnoringModifiers?.lowercased() == "j", self.panel.isKeyWindow {
+                if !event.isARepeat { self.state.calendarDetail = .jump }
+                return nil
+            }
+            if !modifiers.isEmpty { return event }
             switch event.keyCode {
             case 123: self.state.shift(-1,revealGrid:true); return nil
             case 124: self.state.shift(1,revealGrid:true); return nil
@@ -374,8 +397,12 @@ final class TransparentHostingView<Content: View>: NSHostingView<Content> {
         let status = RegisterEventHotKey(UInt32(kVK_Space),UInt32(controlKey | optionKey),identifier,GetApplicationEventTarget(),0,&hotKey)
         if status != noErr { state.message("快捷键已被占用，可点击菜单栏打开") }
     }
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard state.activeNoteDraft?.save() == false else { return .terminateNow }
+        state.activeNoteDraft?.editorWindow?.makeKeyAndOrderFront(nil)
+        return .terminateCancel
+    }
     func applicationWillTerminate(_ notification:Notification) {
-        state.activeNoteDraft?.save()
         timer?.invalidate()
         if let hotKey { UnregisterEventHotKey(hotKey) }
         if let eventHandler { RemoveEventHandler(eventHandler) }

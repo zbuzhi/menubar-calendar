@@ -15,7 +15,7 @@ import CalendarCore
         case .json: ext = "json"; panel.allowedContentTypes = [.json]
         }
         panel.nameFieldStringValue = "\(AppBrand.noteExportName)-\(title).\(ext)"
-        guard NoteSaveDialog.run(panel) == .OK, let url = panel.url else { return }
+        guard AppFileDialog.run(panel) == .OK, let url = panel.url else { return }
         do {
             let data: Data
             switch format {

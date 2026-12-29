@@ -7,8 +7,11 @@ public enum DateFormats {
         ("星期","weekday"),("短星期","weekShort"),("干支年","ganzhi"),("生肖","animal"),
         ("农历月","lunarMonth"),("农历日","lunarDay"),("农历","lunar"),
         ("时","HH"),("12小时","hh"),("不补零时","H"),("分","mm"),("秒","ss"),("上午下午","ampm"),
-        ("时辰","branch"),("时辰与刻","ke"),("节气","term"),("星座","zodiac"),("年内天数","dayOfYear"),("周数","week")
+        ("时辰","branch"),("时辰与刻","ke"),("节气","term"),("数九","winterNine"),("三伏","sanFu"),("星座","zodiac"),("年内天数","dayOfYear"),("周数","week")
     ]
+    public static let defaultMenuTemplate = "{M}月{d}日 {weekShort} {HH}:{mm}"
+    public static let seasonMenuTemplate = defaultMenuTemplate + "[ · {winterNine}][ · {sanFu}]"
+
     public static let presets: [(String, String)] = [
         ("日期与星期", "{M}月{d}日 {weekShort}"),
         ("完整日期时间", "{yyyy}-{MM}-{dd} {HH}:{mm}:{ss}"),
@@ -54,6 +57,26 @@ public enum DateFormats {
     }
     public static func render(_ template: String, date: Date, engine: CalendarEngine, iso: Bool = true) -> String {
         var values: [String:String] = [:]
+        // Most templates need several fields from the same instant.
+        lazy var civil = engine.calendar.dateComponents([.year,.month,.day,.weekday,.hour,.minute,.second],from:date)
+        func pair(_ n: Int) -> String { (n < 10 ? "0" : "") + String(n) }
+        func numericField(_ token: String) -> String {
+            guard engine.calendar.identifier == .gregorian else { return engine.format(date,token) }
+            switch token {
+            case "yyyy" where civil.year! >= 1000: return String(civil.year!)
+            case "yy": return pair(civil.year! % 100)
+            case "MM": return pair(civil.month!)
+            case "M": return String(civil.month!)
+            case "dd": return pair(civil.day!)
+            case "d": return String(civil.day!)
+            case "HH": return pair(civil.hour!)
+            case "H": return String(civil.hour!)
+            case "hh": return pair((civil.hour! + 11) % 12 + 1)
+            case "mm": return pair(civil.minute!)
+            case "ss": return pair(civil.second!)
+            default: return engine.format(date,token)
+            }
+        }
         var lunarDate: LunarDate?
         func lunar() -> LunarDate {
             if let lunarDate { return lunarDate }
@@ -65,12 +88,12 @@ public enum DateFormats {
             if let cached = values[token] { return cached }
             let value: String
             switch token {
-            case "cnYear": value = chineseDigits(engine.calendar.component(.year,from:date))
-            case "cnShortYear": value = chineseDigits(engine.calendar.component(.year,from:date) % 100)
-            case "cnMonth": value = chineseNumber(engine.calendar.component(.month,from:date))
-            case "cnDay": value = chineseNumber(engine.calendar.component(.day,from:date))
-            case "weekday": value = engine.format(date,"EEEE")
-            case "weekShort": value = engine.format(date,"EEE")
+            case "cnYear": value = chineseDigits(civil.year!)
+            case "cnShortYear": value = chineseDigits(civil.year! % 100)
+            case "cnMonth": value = chineseNumber(civil.month!)
+            case "cnDay": value = chineseNumber(civil.day!)
+            case "weekday","weekShort":
+                value = (token == "weekday" ? "星期" : "周") + CalendarMetrics.weekdayTitles(mondayFirst:false)[civil.weekday! - 1]
             case "ganzhi": value = lunar().yearName
             case "animal": value = lunar().animal
             case "lunarMonth": value = lunar().monthName
@@ -79,11 +102,13 @@ public enum DateFormats {
             case "branch": value = engine.traditionalTime(date,detailed:false)
             case "ke": value = engine.traditionalTime(date)
             case "term": value = SolarTerms.on(date,engine:engine)?.name ?? ""
+            case "winterNine": value = WinterNine(date:date,engine:engine)?.title ?? ""
+            case "sanFu": value = SanFu(date:date,engine:engine)?.title ?? ""
             case "zodiac": value = engine.zodiac(date).name
             case "dayOfYear": value = String(engine.progress(date,lunar:false).day)
             case "week": value = String(engine.week(date,iso:iso).week)
             case "ampm": value = engine.format(date,"a")
-            default: value = engine.format(date,token)
+            default: value = numericField(token)
             }
             values[token] = value
             return value

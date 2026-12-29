@@ -1,4 +1,5 @@
 import Foundation
+import CalendarCore
 
 struct SavedFormat: Codable, Identifiable {
     var id = UUID()
@@ -11,6 +12,8 @@ struct Preferences: Codable {
     var glassStyle: String? = "clear"
     var glassTint: Double? = 0
     var notesFollowCalendarDate: Bool? = false
+    var showWinterNine: Bool? = true
+    var showSanFu: Bool? = true
     var theme = "system"
     var material = "glass"
     var backing = 0.12
@@ -38,7 +41,7 @@ struct Preferences: Codable {
     var clock = true
     var traditional = "ke"
     var motion = "soft"
-    var menuTemplate = "{M}月{d}日 {weekShort} {HH}:{mm}"
+    var menuTemplate = DateFormats.defaultMenuTemplate
     var clockTemplate = "{HH}:{mm}:{ss}"
     var copyTemplate = "{yyyy}-{MM}-{dd} {HH}:{mm}:{ss}"
     var favorites: [SavedFormat] = []

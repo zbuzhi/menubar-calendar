@@ -31,6 +31,140 @@ final class CalendarEngineTests {
         let october = e.lunar(e.date(2026,10,21))
         XCTAssertEqual(october.month,9); XCTAssertEqual(october.day,12)
     }
+    func testJumpDate() {
+        let now = e.date(2026,12,31,hour:23)
+        for (input,key) in [("今天","2026-12-31"),("明天","2027-01-01"),("昨天","2026-12-30"),
+                            ("下周一","2027-01-04"),("下周日","2027-01-10"),(" +7 ","2027-01-07"),
+                            ("-1","2026-12-30"),("20280229","2028-02-29"),("2028/2/29","2028-02-29"),
+                            ("2028-02-29","2028-02-29"),("3.15","2026-03-15"),("1/1","2026-01-01")] {
+            XCTAssertEqual(e.jumpDate(from:input,now:now),e.supportedDate(from:key))
+        }
+        for input in ["", "20260229","2027/2/29","2.30","1..2","2028-02/07","12-0002","下周","---1","++7","+9999999999999999999"] {
+            XCTAssertNil(e.jumpDate(from:input,now:now))
+        }
+        let leap = e.date(2028,2,29,hour:23,minute:59,second:59)
+        let start = e.date(2028,2,29,hour:0)
+        for template in DateFormats.copyDefaults + ["{yyyy}年{M}月{d}日 {weekday}"] {
+            let text = DateFormats.render(template,date:leap,engine:e)
+            XCTAssertEqual(e.jumpDate(from:text,now:now),template.contains("{yyyy}") ? start : nil)
+            if text != e.key(leap) { XCTAssertNil(e.supportedDate(from:text)) }
+        }
+        for text in ["2028年2月29日","2028 年 2 月 29 日"," \t2028年2月29日 07:05\n","2028-02-29 00:00"] {
+            XCTAssertEqual(e.jumpDate(from:text,now:now),start)
+            XCTAssertNil(e.supportedDate(from:text))
+        }
+        XCTAssertEqual(e.jumpDate(from:"2100年12月31日 23:59:59",now:now),e.date(2100,12,31,hour:0))
+        for text in ["2028年2月29日 星期三","2027年2月29日","2101年1月1日","2028-02-29 24:00",
+                     "2028年2月29日 23:60","2028/02/29 12:59:60","2028年2月29日 9:05","07:05",
+                     "日期2028年2月29日","2028年2月29日备注","2028-02-29 12:00 UTC"] {
+            XCTAssertNil(e.jumpDate(from:text,now:now))
+        }
+        XCTAssertNil(e.jumpDate(from:"-1",now:e.supportedDates.lowerBound))
+        XCTAssertNil(e.jumpDate(from:"明天",now:e.supportedDates.upperBound))
+        for year in CalendarEngine.supportedYears {
+            let date = e.date(year,12,31,hour:23,minute:59)
+            XCTAssertEqual(e.key(date),e.format(date,"yyyy-MM-dd"))
+        }
+        testSeasonalJump()
+    }
+    func testRelativeWeekdays() {
+        let monday = e.date(2026,12,28,hour:0)
+        let names = ["一","二","三","四","五","六","日","天"]
+        let namedWeeks = [("上",-1),("",0),("本",0),("这",0),("下",1),("下下",2)]
+        for firstWeekday in [1,2] {
+            var local = e
+            local.calendar.firstWeekday = firstWeekday
+            for today in 0...6 {
+                let now = e.addingDays(today + 1,to:monday).addingTimeInterval(-1)
+                for (index,name) in names.enumerated() {
+                    let day = min(index,6)
+                    for unit in ["周","星期"] {
+                        for (prefix,week) in namedWeeks {
+                            let input = prefix + unit + name
+                            XCTAssertEqual(local.jumpDate(from:input,now:now),e.addingDays(week * 7 + day,to:monday))
+                        }
+                        for prefix in ["下个","下一个"] {
+                            let date = e.addingDays(day + (day <= today ? 7 : 0),to:monday)
+                            XCTAssertEqual(local.jumpDate(from:prefix + unit + name,now:now),date)
+                        }
+                    }
+                }
+            }
+        }
+        XCTAssertEqual(e.jumpDate(from:" 这周四 ",now:e.date(2024,2,28)),e.date(2024,2,29,hour:0))
+        XCTAssertEqual(e.jumpDate(from:"上星期日",now:e.date(2024,3,1)),e.date(2024,2,25,hour:0))
+        XCTAssertNil(e.jumpDate(from:"上周日",now:e.supportedDates.lowerBound))
+        XCTAssertNil(e.jumpDate(from:"下一个周日",now:e.supportedDates.upperBound))
+        for query in ["上周","下下星期","周七","周0","下下下周五","周星期五","明周六","去年周日","下周一早上"] {
+            XCTAssertNil(e.jumpDate(from:query,now:monday))
+        }
+        for query in ["周五","上周日","下下周一","下一个星期二"] {
+            XCTAssertNil(e.supportedDate(from:query))
+            XCTAssertNil(e.nextNamedDate(from:query,now:monday))
+        }
+    }
+    func testSeasonalJump() {
+        let bounds = e.supportedDates
+        let january = e.date(2027,1,1)
+        func check(_ input: String,_ reference: Date,_ expected: Date,_ name: String,winterYear: Int? = nil) {
+            let jump = e.seasonalJump(from:input,reference:reference)
+            guard bounds.contains(expected) else { XCTAssertNil(jump); return }
+            XCTAssertEqual(jump?.date,e.calendar.startOfDay(for:expected))
+            XCTAssertTrue(jump?.label.contains(name) == true)
+            if let winterYear { XCTAssertTrue(jump?.label.contains(String(winterYear)) == true) }
+        }
+        for year in CalendarEngine.supportedYears {
+            let reference = e.date(year,6,15)
+            for term in SolarTerms.events(year:year,engine:e) {
+                check(term.name,reference,term.date,term.name)
+                check("\(year)年\(term.name)",january,term.date,term.name)
+            }
+            for period in SeasonKind.sanFu.periods(year:year,engine:e) {
+                check(period.name,reference,period.start,period.name)
+                check("\(year)年\(period.name)",january,period.start,period.name)
+            }
+        }
+        for year in SeasonKind.winterNine.supportedYears {
+            let periods = SeasonKind.winterNine.periods(year:year,engine:e)
+            for period in periods {
+                check("\(year)年\(period.name)",january,period.start,period.name,winterYear:year)
+                if year >= CalendarEngine.supportedYears.lowerBound {
+                    check(period.name,e.date(year,12,1),period.start,period.name,winterYear:year)
+                }
+                if year < CalendarEngine.supportedYears.upperBound {
+                    check(period.name,e.date(year + 1,1,1,hour:0),period.start,period.name,winterYear:year)
+                }
+            }
+        }
+        // The last day of 九九 still refers to the previous winter. The next day switches years.
+        let end = SeasonKind.winterNine.periods(year:2026,engine:e).last!.end
+        let next = e.addingDays(1,to:end)
+        let third = e.date(2027,1,9,hour:0)
+        check("  2026年三九  ",next,third,"三九",winterYear:2026)
+        check("三九",next.addingTimeInterval(-1),third,"三九",winterYear:2026)
+        check("三九",next,SeasonKind.winterNine.periods(year:2027,engine:e)[2].start,"三九",winterYear:2027)
+        check(" 立春 ",e.date(2026,1,1),e.date(2026,2,4),"立春")
+        check("2026年中伏",january,e.date(2026,7,25),"中伏")
+        for input in ["","  ","春","三伏","数九","初九","冬至日","2026立春","26年立春","02026年立春",
+                      "２０２６年立春","+2026年立春","2026 年三九","2026年 三九","立 春","2026年中伏后",
+                      "1899年九九","1900年立春","1900年末伏","1900年一九","2100年三九","2101年小寒"] {
+            XCTAssertNil(e.seasonalJump(from:input,reference:january))
+        }
+        for input in ["立春","2026年中伏","2026年三九"] { XCTAssertNil(e.supportedDate(from:input)) }
+    }
+    func testDayTitles() {
+        for engine in [e,CalendarEngine(timeZone:TimeZone(secondsFromGMT:0)!)] {
+            for year in CalendarEngine.supportedYears {
+                let day = engine.date(year,12,31,hour:23,minute:59)
+                XCTAssertEqual(engine.dayTitle(day),engine.format(day,"yyyy年M月d日 EEEE"))
+                XCTAssertEqual(engine.dayTitle(day,includingYear:false),engine.format(day,"M月d日 EEEE"))
+            }
+        }
+        let january = e.date(2027,1,1,hour:0)
+        XCTAssertEqual(e.dayTitle(january),"2027年1月1日 星期五")
+        XCTAssertEqual(e.dayTitle(january.addingTimeInterval(-1)),"2026年12月31日 星期四")
+        XCTAssertEqual(CalendarEngine(timeZone:TimeZone(secondsFromGMT:0)!).dayTitle(january),"2026年12月31日 星期四")
+    }
     func testMonthGridDoesNotDropSixthWeek() {
         let feb = e.monthDays(e.date(2026,2,1))
         XCTAssertEqual(feb.count,35); XCTAssertEqual(e.key(feb.first!),"2026-01-26")
@@ -53,6 +187,13 @@ final class CalendarEngineTests {
         let lunarStart = e.progress(e.date(2026,2,17,hour:0),lunar:true)
         XCTAssertEqual(lunarStart.day,1); XCTAssertEqual(lunarStart.fraction,0)
         XCTAssertEqual(e.progress(e.date(2025,8,1),lunar:true).total,384)
+        let now = e.date(2026,12,10,hour:16)
+        for lunar in [false,true] {
+            XCTAssertEqual(e.progressForDay(e.date(2026,12,10,hour:0),lunar:lunar,now:now).fraction,
+                           e.progress(now,lunar:lunar).fraction)
+            XCTAssertEqual(e.progressForDay(e.date(2026,12,9,hour:17),lunar:lunar,now:now).fraction,
+                           e.progress(e.date(2026,12,9,hour:0),lunar:lunar).fraction)
+        }
     }
     func testISOWeekUsesWeekYear() {
         XCTAssertEqual(e.week(e.date(2021,1,1),iso:true).year,2020)
@@ -83,15 +224,200 @@ final class CalendarEngineTests {
         XCTAssertEqual(DateFormats.refreshInterval(for:"{HH}:{mm}:{ss}"),1)
         XCTAssertEqual(DateFormats.refreshInterval(for:"{HH}:{mm}[:{ss}]"),1)
     }
+    func testSeasonMenu() {
+        let base = DateFormats.defaultMenuTemplate, seasonal = DateFormats.seasonMenuTemplate
+        XCTAssertEqual(base,"{M}月{d}日 {weekShort} {HH}:{mm}")
+        XCTAssertEqual(DateFormats.refreshInterval(for:seasonal),60)
+        XCTAssertEqual(DateFormats.templateParts(seasonal).joined(),seasonal)
+        for (date,title) in [
+            (e.date(2026,12,22,hour:0),"12月22日 周二 00:00 · 一九第1天"),
+            (e.date(2027,1,12,hour:9,minute:5),"1月12日 周二 09:05 · 三九第4天"),
+            (e.date(2027,3,13,hour:0),"3月13日 周六 00:00"),
+            (e.date(2026,8,13,hour:23,minute:59),"8月13日 周四 23:59 · 中伏第20天"),
+            (e.date(2026,8,14,hour:0),"8月14日 周五 00:00 · 末伏第1天"),
+            (e.date(2027,8,19,hour:0),"8月19日 周四 00:00")
+        ] {
+            XCTAssertEqual(DateFormats.render(seasonal,date:date,engine:e),title)
+        }
+        for (kind,year) in [(SeasonKind.winterNine,2026),(.sanFu,2026),(.sanFu,2027)] {
+            let rows = kind.periods(year:year,engine:e)
+            for row in rows {
+                for offset in 0..<row.duration {
+                    let day = e.addingDays(offset,to:row.start)
+                    let initial = DateFormats.render(base,date:day,engine:e)
+                    XCTAssertEqual(DateFormats.render(seasonal,date:day,engine:e),initial + " · \(row.name)第\(offset + 1)天")
+                }
+            }
+            for day in [rows.first!.start.addingTimeInterval(-1),e.addingDays(1,to:rows.last!.end)] {
+                XCTAssertEqual(DateFormats.render(seasonal,date:day,engine:e),DateFormats.render(base,date:day,engine:e))
+            }
+        }
+        print("Checked: menu preset, all nine winter periods, short and long summers and midnight transitions")
+    }
     func testSolarTermModelAndDayOne() {
+        // Civil dates at which the previous low-order longitude estimate crossed midnight.
+        // Dates use the calendar's historical Asia/Shanghai time zone.
+        let boundaries = [
+            ("1912-10-09","寒露"),("1917-12-08","大雪"),("1919-08-08","立秋"),
+            ("1923-02-19","雨水"),("1950-04-20","谷雨"),("1951-12-23","冬至"),
+            ("2014-03-06","惊蛰"),("2016-07-07","小暑"),("2045-07-07","小暑"),
+            ("2047-03-06","惊蛰"),("2051-03-20","春分"),("2082-01-20","大寒"),
+            ("2084-03-20","春分"),("2097-05-05","立夏")
+        ]
+        for (key,name) in boundaries {
+            let day = e.supportedDate(from:key)!
+            XCTAssertEqual(SolarTerms.on(day,engine:e)?.name,name)
+            XCTAssertEqual(e.seasonalJump(from:name,reference:day)?.date,day)
+            XCTAssertEqual(e.nextNamedDate(from:"下个" + name,now:e.addingDays(-1,to:day))?.date,day)
+        }
+        let start = e.date(1951,12,23,hour:0)
+        XCTAssertNil(WinterNine(date:start.addingTimeInterval(-1),engine:e))
+        XCTAssertEqual(WinterNine(date:start,engine:e)?.title,"一九第1天")
+        XCTAssertEqual(e.seasonDayJump(from:"三九第1天",reference:e.date(1952,1,1)),
+                       .match(date:e.date(1952,1,10,hour:0),label:"1951 年冬至 · 三九第1天"))
+        let midnight = SolarTerms.events(year:1979,engine:e)[1]
+        XCTAssertEqual(e.key(midnight.date),"1979-01-20")
+        XCTAssertEqual(midnight.localTime(engine:e),"23:59")
         let events = SolarTerms.events(year:2026,engine:e)
         XCTAssertEqual(events.count,24)
         XCTAssertEqual(e.key(events[2].date),"2026-02-04")
+        for (index,time) in [(2,"04:02"),(6,"02:40"),(11,"16:25"),(14,"19:43"),(23,"04:50")] {
+            XCTAssertEqual(events[index].localTime(engine:e),time)
+        }
+        let spring = events[2].date
+        XCTAssertTrue(spring > e.date(2026,2,4,hour:4,minute:2))
+        XCTAssertTrue(spring < e.date(2026,2,4,hour:4,minute:2,second:10))
+        XCTAssertTrue(e.stemMonth(spring.addingTimeInterval(-1)) != e.stemMonth(spring))
+        XCTAssertEqual(SolarTerms.events(year:2026,engine:CalendarEngine(timeZone:TimeZone(secondsFromGMT:0)!)),events)
         XCTAssertEqual(e.key(events[19].date),"2026-10-23")
+        // In the bundled table, 小寒 lands exactly at midnight in UTC+11.
+        // The end of the preceding civil day must be excluded.
+        let east = CalendarEngine(timeZone:TimeZone(secondsFromGMT:11 * 3600)!)
+        let edge = east.date(2068,1,6,hour:0)
+        let first = SolarTerms.events(year:2068,engine:east)[0]
+        XCTAssertEqual(first.date,edge)
+        XCTAssertNil(SolarTerms.on(edge.addingTimeInterval(-1),engine:east))
+        XCTAssertEqual(SolarTerms.surrounding(edge.addingTimeInterval(-1),engine:east).next,first)
+        XCTAssertEqual(SolarTerms.on(edge,engine:east),first)
+        XCTAssertEqual(SolarTerms.surrounding(edge,engine:east).current,first)
+        let utc = CalendarEngine(timeZone:TimeZone(secondsFromGMT:0)!)
+        XCTAssertEqual(SolarTerms.on(utc.date(2026,2,3,hour:0),engine:utc),events[2])
+        XCTAssertNil(SolarTerms.on(utc.date(2026,2,4,hour:0),engine:utc))
         let around = SolarTerms.surrounding(e.date(2026,10,23,hour:0),engine:e)
         XCTAssertEqual(around.current.name,"霜降")
         XCTAssertEqual(e.days(from:around.current.date,to:e.date(2026,10,23)),0)
-        XCTAssertEqual(SolarTerms.surrounding(e.date(2026,1,1),engine:e).current.name,"冬至")
+        let names = ["小寒","大寒","立春","雨水","惊蛰","春分","清明","谷雨","立夏","小满","芒种","夏至",
+                     "小暑","大暑","立秋","处暑","白露","秋分","寒露","霜降","立冬","小雪","大雪","冬至"]
+        for year in CalendarEngine.supportedYears {
+            let terms = SolarTerms.events(year:year,engine:e)
+            XCTAssertEqual(terms.map(\.name),names)
+            var previous = SolarTerms.events(year:year - 1,engine:e).last!
+            let january = SolarTerms.surrounding(e.date(year,1,1,hour:0),engine:e)
+            XCTAssertEqual(january.current,previous)
+            XCTAssertEqual(january.current.name,"冬至")
+            XCTAssertEqual(terms.first,january.next)
+            for (index,term) in terms.enumerated() {
+                XCTAssertEqual(term.index,index)
+                XCTAssertEqual(e.calendar.component(.year,from:term.date),year)
+                XCTAssertEqual(e.calendar.component(.month,from:term.date),index / 2 + 1)
+                XCTAssertTrue(previous.date < term.date)
+                let day = e.calendar.dateInterval(of:.day,for:term.date)!
+                let before = SolarTerms.surrounding(day.start.addingTimeInterval(-1),engine:e)
+                XCTAssertEqual(before.current,previous)
+                XCTAssertEqual(before.next,term)
+                XCTAssertEqual(SolarTerms.surrounding(day.start,engine:e).current,term)
+                XCTAssertEqual(SolarTerms.on(day.start,engine:e),term)
+                XCTAssertEqual(SolarTerms.on(day.end.addingTimeInterval(-1),engine:e),term)
+                XCTAssertNil(SolarTerms.on(day.end,engine:e))
+                previous = term
+            }
+        }
+    }
+    func testWinterNine() {
+        let names = ["一九","二九","三九","四九","五九","六九","七九","八九","九九"]
+        for year in [1900,2023,2025,2026,2027,2099,2100] {
+            let solstice = e.calendar.startOfDay(for:SolarTerms.events(year:year,engine:e)[23].date)
+            XCTAssertNil(WinterNine(date:solstice.addingTimeInterval(-1),engine:e))
+            for offset in 0..<81 {
+                let morning = e.addingDays(offset,to:solstice)
+                let nine = WinterNine(date:morning,engine:e)
+                XCTAssertEqual(nine?.name,names[offset/9])
+                XCTAssertEqual(nine?.day,offset%9+1)
+                XCTAssertEqual(nine,WinterNine(date:e.addingDays(1,to:morning).addingTimeInterval(-1),engine:e))
+            }
+            XCTAssertNil(WinterNine(date:e.addingDays(81,to:solstice),engine:e))
+        }
+        XCTAssertEqual(WinterNine(date:e.date(2026,12,22,hour:0),engine:e)?.title,"一九第1天")
+        XCTAssertEqual(WinterNine(date:e.date(2026,12,31),engine:e)?.title,"二九第1天")
+        XCTAssertEqual(WinterNine(date:e.date(2027,1,9),engine:e)?.title,"三九第1天")
+        XCTAssertEqual(WinterNine(date:e.date(2024,2,29),engine:e)?.title,"八九第7天")
+        XCTAssertEqual(DateFormats.render("{M}月{d}日[ · {winterNine}]",date:e.date(2027,1,10),engine:e),"1月10日 · 三九第2天")
+        XCTAssertEqual(DateFormats.render("{M}月{d}日[ · {winterNine}]",date:e.date(2027,4,10),engine:e),"4月10日")
+    }
+    func testSanFu() {
+        let template = "{M}月{d}日[ · {sanFu}][ · {winterNine}]"
+        XCTAssertEqual(DateFormats.render(template,date:e.date(2026,8,13),engine:e),"8月13日 · 中伏第20天")
+        XCTAssertEqual(DateFormats.render(template,date:e.date(2026,8,24),engine:e),"8月24日")
+        XCTAssertEqual(DateFormats.render(template,date:e.date(2026,12,31),engine:e),"12月31日 · 二九第1天")
+        let leapFifth = e.date(2009,6,27)
+        let leap = e.lunar(leapFifth)
+        XCTAssertEqual(leap.monthName + leap.dayName,"闰五月初五")
+        let festivals: [(Date,[String])] = [
+            (e.date(2020,10,1),["中秋节","国庆节"]), (e.date(2026,10,1),["国庆节"]),
+            (e.date(2026,2,16),["除夕"]), (e.date(2026,2,17),["春节"]), (e.date(2026,12,25),["圣诞节"]),
+            (e.date(2009,5,28),["端午节"]), (leapFifth,[])
+        ]
+        for (date,expected) in festivals {
+            let lunar = e.lunar(date)
+            XCTAssertEqual(e.festivals(date,lunarDate:lunar),expected)
+            XCTAssertEqual(e.festivals(date),expected)
+            XCTAssertEqual(e.festival(date,lunarDate:lunar),expected.first)
+            XCTAssertEqual(e.festival(date),expected.first)
+        }
+        for (year,july,august,length) in [(1901,21,10,10),(2023,11,10,20),(2025,20,9,10),
+                                         (2026,15,14,20),(2035,18,7,10),(2100,17,16,20)] {
+            let first = e.date(year,7,july,hour:0)
+            let last = e.date(year,8,august,hour:0)
+            XCTAssertNil(SanFu(date:first.addingTimeInterval(-1),engine:e))
+            XCTAssertEqual(SanFu(date:first,engine:e)?.title,"初伏第1天")
+            XCTAssertEqual(SanFu(date:e.addingDays(10,to:first),engine:e)?.title,"中伏第1天")
+            XCTAssertEqual(SanFu(date:last.addingTimeInterval(-1),engine:e)?.title,"中伏第\(length)天")
+            XCTAssertEqual(SanFu(date:last,engine:e)?.title,"末伏第1天")
+            let end = e.addingDays(10,to:last)
+            XCTAssertEqual(SanFu(date:end.addingTimeInterval(-1),engine:e)?.title,"末伏第10天")
+            XCTAssertNil(SanFu(date:end,engine:e))
+        }
+        XCTAssertEqual(e.stemDay(e.date(2026,7,15)),"庚寅日")
+        XCTAssertEqual(e.stemDay(e.date(2000,1,6)),"癸亥日")
+        XCTAssertEqual(e.stemDay(e.date(2000,1,7)),"甲子日")
+        // Independent check by walking the civil calendar and counting actual 庚 days.
+        for year in CalendarEngine.supportedYears {
+            let terms = SolarTerms.events(year:year,engine:e)
+            func geng(_ count: Int,from term: SolarTerm) -> Date {
+                var candidate = e.calendar.startOfDay(for:term.date)
+                var remaining = count
+                for _ in 0..<(10 * count) {
+                    if e.stemDay(candidate).hasPrefix("庚") { remaining -= 1 }
+                    if remaining == 0 { break }
+                    candidate = e.addingDays(1,to:candidate)
+                }
+                return candidate
+            }
+            let first = geng(3,from:terms[11])
+            let middle = geng(4,from:terms[11])
+            let last = geng(1,from:terms[14])
+            let length = e.days(from:middle,to:last)
+            XCTAssertTrue(length == 10 || length == 20)
+            XCTAssertNil(SanFu(date:e.addingDays(-1,to:first),engine:e))
+            for (name,start,duration) in [("初伏",first,10),("中伏",middle,length),("末伏",last,10)] {
+                for index in 0..<duration {
+                    let result = SanFu(date:e.addingDays(index,to:start),engine:e)
+                    XCTAssertEqual(result?.title,"\(name)第\(index + 1)天")
+                    XCTAssertEqual(result?.duration,duration)
+                }
+            }
+            XCTAssertNil(SanFu(date:e.addingDays(10,to:last),engine:e))
+        }
     }
     func testHolidayOverridesWeekendsAndUnknownYears() {
         let h = HolidayCalendar(engine:e)
@@ -100,7 +426,8 @@ final class CalendarEngineTests {
         XCTAssertEqual(h.workDays(from:e.date(2026,10,1),to:e.date(2026,10,10),engine:e),3)
         XCTAssertEqual(h.workDays(from:e.date(2026,10,10),to:e.date(2026,10,1),engine:e),3)
         XCTAssertEqual(h.workDays(from:e.date(2027,1,1,hour:0),to:e.date(2027,1,1,hour:23),engine:e),0)
-        XCTAssertNil(h.workDays(from:e.date(2026,12,31),to:e.date(2027,1,2),engine:e))
+        XCTAssertEqual(h.workDays(from:e.date(2026,12,31),to:e.date(2027,1,2),engine:e),0)
+        XCTAssertNil(h.workDays(from:e.date(2027,12,31),to:e.date(2028,1,2),engine:e))
         let yearStart = e.date(2026,1,1), yearEnd = e.date(2026,12,31)
         let expected = (1...e.days(from:yearStart,to:yearEnd)).filter { offset in
             let day = e.addingDays(offset,to:yearStart)
@@ -110,8 +437,10 @@ final class CalendarEngineTests {
         XCTAssertEqual(h.workDays(from:yearEnd,to:yearStart,engine:e),expected)
         XCTAssertEqual(h.nextBreak(after:e.date(2026,10,1),engine:e)?.date,e.date(2026,10,1,hour:0))
         XCTAssertEqual(h.nextBreak(after:e.date(2026,2,14),engine:e)?.name,"春节")
-        XCTAssertNil(h.nextBreak(after:e.date(2026,10,10),engine:e))
-        XCTAssertNil(h.nextBreak(after:e.date(2027,1,1),engine:e))
+        XCTAssertEqual(h.nextBreak(after:e.date(2026,10,10),engine:e)?.date,e.date(2027,1,1,hour:0))
+        XCTAssertEqual(h.nextBreak(after:e.date(2027,1,1),engine:e)?.name,"元旦")
+        XCTAssertNil(h.nextBreak(after:e.date(2027,10,10),engine:e))
+        checkBundledHolidayPlan()
         var singleBreak = h
         singleBreak.entries = ["2026-12-31":h.entries["2026-10-01"]!]
         let end = e.date(2026,12,31,hour:0)
@@ -258,9 +587,14 @@ func checkNoteRanges() {
 }
 
 @main struct CheckRunner { static func main() async {
-if let option = CommandLine.arguments.firstIndex(of:"--validate-holidays"), CommandLine.arguments.count > option + 1 {
+let options = Array(CommandLine.arguments.dropFirst())
+if options.first == "--validate-holidays" {
+    guard options.count == 2, !options[1].hasPrefix("--") else {
+        print("Usage: --validate-holidays <directory>")
+        exit(2)
+    }
     do {
-        let root = URL(fileURLWithPath:CommandLine.arguments[option+1],isDirectory:true)
+        let root = URL(fileURLWithPath:options[1],isDirectory:true)
         let manifest = try JSONDecoder().decode(HolidayManifest.self,from:Data(contentsOf:root.appendingPathComponent("index.json")))
         for year in manifest.years.keys.sorted() {
             let item = manifest.years[year]!
@@ -273,11 +607,15 @@ if let option = CommandLine.arguments.firstIndex(of:"--validate-holidays"), Comm
     if failures > 0 { exit(1) }
     return
 }
-if CommandLine.arguments.contains("--live-holidays") {
+if options.first == "--live-holidays" {
+    let requested = options.dropFirst().compactMap(Int.init)
+    guard requested.count == options.count - 1 else {
+        print("Usage: --live-holidays [year ...]")
+        exit(2)
+    }
     let directory = FileManager.default.temporaryDirectory.appendingPathComponent("calendar-live-\(UUID().uuidString)")
     defer { try? FileManager.default.removeItem(at:directory) }
     let repository = HolidayRepository(directory:directory)
-    let requested = CommandLine.arguments.dropFirst().compactMap(Int.init)
     for year in requested.isEmpty ? [2026,2027] : requested {
         let record = await repository.load(year:year)
         print("Live year=\(year) entries=\(record.entries.count) complete=\(record.complete) provider=\(record.provider) status=\(record.outcome)")
@@ -285,17 +623,95 @@ if CommandLine.arguments.contains("--live-holidays") {
     return
 }
 let checks = CalendarEngineTests()
+let focused: [String:() async -> Void] = [
+    "--verify-break-countdown":checkBreakCountdown,
+    "--verify-calendar-colors": {
+        checks.testThemeAccentsRemainReadable()
+        print("Checked: 12 calendar ink pairs and selected-day contrast")
+    },
+    "--verify-calendar-export":checkAnnualSchedules,
+    "--verify-date-input":{
+        checks.testSupportedDateInput()
+        checks.testJumpDate()
+        checks.testRelativeWeekdays()
+    },
+    "--verify-formats":{
+        checks.testFormatSeparatorsAndChineseAndOptionalFields()
+        checks.testDayTitles()
+        checkDisplayFormats()
+    },
+    "--verify-holiday-input":checkHolidayLookup,
+    "--verify-holiday-plan":{
+        checks.testHolidayOverridesWeekendsAndUnknownYears()
+        checkDateCalculations()
+        checkImminentMakeup()
+        checkNoteWorkdays()
+    },
+    "--verify-holiday-repository":checkHolidayRepository,
+    "--verify-long-queries":checkLongDateQueries,
+    "--verify-moon":{
+        checks.testMoonPhaseIsBounded()
+        checkMoonDays()
+    },
+    "--verify-season-days":{
+        checks.testSeasonalJump()
+        checkSeasonDayQueries()
+    },
+    "--verify-season-menu":checks.testSeasonMenu,
+    "--verify-season-schedules":checkSeasonSchedules,
+    "--verify-season-span":checkSeasonSpans,
+    "--verify-solar-terms":{
+        checks.testSolarTermModelAndDayOne()
+        checks.testWinterNine()
+        checks.testSanFu()
+        print("Checked: midnight crossings, local term times, instant-based stem months, winter and San Fu anchors")
+    },
+    "--verify-workday-coverage":checkWorkdayIntervals,
+    "--verify-workday-search":checkWorkdayInputs
+]
+if options == ["--list"] {
+    print(focused.keys.sorted().joined(separator:"\n"))
+    return
+}
+if !options.isEmpty {
+    if let unknown = options.first(where:{ focused[$0] == nil }) {
+        print("Unknown check \(unknown). Use --list to show the available groups.")
+        exit(2)
+    }
+    var seen = Set<String>()
+    for option in options where seen.insert(option).inserted {
+        print("Running \(option)")
+        await focused[option]?()
+    }
+    if failures > 0 { exit(1) }
+    return
+}
 checks.testSupportedDateInput(); print("Checked: strict date input, leap days and supported year boundaries")
+checks.testJumpDate(); print("Checked: interactive date shorthand, relative dates and stable storage keys")
 checks.testLunarNewYearAndLeapMonth(); print("Checked: testLunarNewYearAndLeapMonth")
+checkLunarMonths()
+checks.testDayTitles(); print("Checked: full and abbreviated Chinese day headings, weekdays and timezone boundaries")
 checks.testMonthGridDoesNotDropSixthWeek(); print("Checked: testMonthGridDoesNotDropSixthWeek")
 checks.testZodiacBoundaryAndYearRollover(); print("Checked: testZodiacBoundaryAndYearRollover")
 checks.testYearProgressBoundaries(); print("Checked: testYearProgressBoundaries")
 checks.testISOWeekUsesWeekYear(); print("Checked: testISOWeekUsesWeekYear")
 checks.testTraditionalClockQuarterAndMidnight(); print("Checked: testTraditionalClockQuarterAndMidnight")
 checks.testFormatSeparatorsAndChineseAndOptionalFields(); print("Checked: testFormatSeparatorsAndChineseAndOptionalFields")
+checkDisplayFormats()
+checks.testSeasonMenu()
 checks.testSolarTermModelAndDayOne(); print("Checked: testSolarTermModelAndDayOne")
+checks.testWinterNine(); print("Checked: all 81 winter days, winter solstice, leap days, year rollover and optional templates")
+checks.testSanFu(); print("Checked: San Fu in all 200 supported years, including Geng term dates and midnight boundaries")
+checkSeasonSchedules()
+checkSeasonSpans()
+checkAnnualSchedules()
+checkSeasonDayQueries()
+checkFestivalJumps()
+checkNextNamedDates()
+checks.testRelativeWeekdays(); print("Checked: relative weekdays, week starts, leap day, year boundaries and next occurrence")
 checks.testHolidayOverridesWeekendsAndUnknownYears(); print("Checked: testHolidayOverridesWeekendsAndUnknownYears")
 checks.testMoonPhaseIsBounded(); print("Checked: testMoonPhaseIsBounded")
+checkMoonDays()
 checks.testSettingsPlacementPreservesCalendarAtEitherEdge(); print("Checked: settings preserve calendar position")
 checks.testSettingsPlacementHandlesSmallAndSecondaryScreens(); print("Checked: small and secondary screens")
 checks.testHoverSpringCanReverseWithoutResettingVelocity(); print("Checked: continuous hover retargeting")
@@ -305,8 +721,19 @@ checks.testThemeAccentsRemainReadable(); print("Checked: accent and selection te
 checkNoteRanges()
 checkNoteQueries()
 checkNoteActions()
+checkDateCalculations()
+checkWorkdayIntervals()
+checkWorkdayInputs()
+checkHolidayLookup()
+checkLongDateQueries()
+checkImminentMakeup()
+checkBreakCountdown()
+checkCivilDayBoundaries()
+checkNoteWorkdays()
+checkNoteRecovery()
 checkMonthSwipes()
 await checkHolidayRepository()
 checkBelowPlacement()
-if failures > 0 { print("FAILED: \(failures) assertions"); exit(1) }; print("All 23 check groups passed.")
+if failures > 0 { print("FAILED: \(failures) assertions"); exit(1) }
+print("All core check groups passed.")
 } }

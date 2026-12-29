@@ -3,14 +3,24 @@ import SwiftUI
 import CalendarCore
 
 @MainActor final class NoteDraft: ObservableObject {
+    enum SaveState: String {
+        case saved = "已自动保存"
+        case pending = "正在保存…"
+        case failed = "保存失败，请重试"
+    }
     @Published var document = NoteDocument()
-    @Published var saveStatus = "已自动保存"
+    @Published private(set) var saveState: SaveState = .saved
+    var saveStatus: String { saveState.rawValue }
     let undo = UndoManager()
     weak var editorWindow: NSWindow?
     private weak var state: AppState?
     private var lastSaved: NoteDocument?
     private var pending: Task<Void,Never>?
-    func begin(_ state: AppState) { self.state = state; document = state.noteDocument; lastSaved = document }
+    func begin(_ state: AppState) {
+        pending?.cancel(); pending = nil
+        self.state = state; document = state.noteDocument; lastSaved = document
+        saveState = .saved
+    }
     func change(_ update: (inout NoteDocument) -> Void) {
         var next = document; update(&next)
         guard next != document else { return }
@@ -21,27 +31,33 @@ import CalendarCore
         undo.registerUndo(withTarget:self) { $0.replace(previous) }
         document = next
         guard state != nil else { return }
-        saveStatus = "正在保存…"; pending?.cancel()
+        saveState = .pending; pending?.cancel()
         pending = Task { [weak self] in
             do { try await Task.sleep(nanoseconds:400_000_000) } catch { return }
             self?.flush()
         }
     }
-    func flush() {
+    @discardableResult func flush() -> Bool {
         pending?.cancel(); pending = nil
-        guard let state, !state.notesReadOnly else { return }
+        if saveState == .saved && document == lastSaved { return true }
         let saved = document.cleaned()
-        if saved == lastSaved { saveStatus = "已自动保存"; return }
-        if state.saveNotes(saved) { lastSaved = saved; saveStatus = "已自动保存" }
-        else { saveStatus = "保存失败，请重试" }
+        if saved != lastSaved {
+            guard state?.saveNotes(saved) == true else {
+                saveState = .failed
+                return false
+            }
+            lastSaved = saved
+        }
+        saveState = .saved
+        return true
     }
     func finishEditing(_ id: UUID?) {
         if let id { change { $0.entries.removeAll { $0.id == id && NoteDocument.isEmptyDraft($0) } } }
         flush()
     }
-    func save() {
+    @discardableResult func save() -> Bool {
         commitEditorText()
-        flush()
+        return flush()
     }
     func commitEditorText() {
         (editorWindow?.firstResponder as? GrowingNoteTextView)?.commitText()
@@ -113,6 +129,12 @@ enum NoteColors {
 }
 
 struct NoteEditor: View {
+    private enum SearchPeriod { case current, all, throughToday }
+    private struct MoveRequest: Identifiable {
+        let id = UUID()
+        let ids: Set<UUID>
+        let date: Date
+    }
     private struct ExportRequest: Identifiable {
         let id = UUID()
         let document: NoteDocument
@@ -146,7 +168,7 @@ struct NoteEditor: View {
     @State private var dateHoverTask: Task<Void,Never>?
     @State private var searchPresented = false
     @State private var searchText = ""
-    @State private var searchAllDates = false
+    @State private var searchPeriod: SearchPeriod = .current
     @State private var dayOpenedInCalendar: String?
     @State private var completionFilter: NoteCompletionFilter = .all
     @State private var pendingCompletionIDs: Set<UUID> = []
@@ -157,9 +179,8 @@ struct NoteEditor: View {
     @FocusState private var searchFocused: Bool
     @State private var insertionPicker = false
     @State private var insertionDate = Date()
-    @State private var movingIDs: Set<UUID> = []
-    @State private var movingDate = Date()
-    @State private var movePicker = false
+    @State private var moveRequest: MoveRequest?
+    @State private var pendingWorkdayMove: Task<Void,Never>?
     @State private var notice: NoteNotice?
     @State private var noticeDismissTask: Task<Void,Never>?
     @LocalState<NoteDateScope> private var dateScope = .day
@@ -186,17 +207,29 @@ struct NoteEditor: View {
     @LocalState<ExportRequest?> private var exportRequest = nil
     private var scheme: ColorScheme { state.colorScheme ?? inheritedScheme }
     private var palette: SettingsPalette { SettingsPalette(scheme) }
-    private var allDates: Bool { searchAllDates || dateScope != .day }
+    private var allDates: Bool { searchPeriod != .current || dateScope != .day }
     private var dateRange: NoteDateRange { NoteDateRange(scope:dateScope,anchor:rangeAnchor,from:rangeStart,through:rangeEnd,engine:state.engine) }
-    private var effectiveRange: NoteDateRange { searchAllDates ? NoteDateRange(scope:.all,anchor:rangeAnchor,from:rangeStart,through:rangeEnd,engine:state.engine) : dateRange }
-    private var displayedDay: String? { dateScope == .day && !searchAllDates ? dateRange.start : nil }
+    private var effectiveRange: NoteDateRange {
+        switch searchPeriod {
+        case .current: return dateRange
+        case .all: return NoteDateRange(scope:.all,anchor:rangeAnchor,from:rangeStart,through:rangeEnd,engine:state.engine)
+        case .throughToday: return NoteDateRange(through:state.currentDay,engine:state.engine)
+        }
+    }
+    private var displayedDay: String? { allDates ? nil : dateRange.start }
     private var query: NoteQuery { NoteQuery(range:effectiveRange,tagID:tagID,text:searchText,completion:completionFilter) }
     private var visible: [NoteEntry] { query.entries(in:draft.document,preserving:editingID,preservingIDs:pendingCompletionIDs) }
     private var foldable: Set<UUID> { Set(visible.map(\.id)).intersection(collapsibleIDs) }
-    private var rangeTitle: String { dateRange.title(scope:dateScope,anchor:rangeAnchor,engine:state.engine) }
+    private var rangeTitle: String {
+        switch searchPeriod {
+        case .current: return dateRange.title(scope:dateScope,anchor:rangeAnchor,engine:state.engine)
+        case .all: return "全部日期"
+        case .throughToday: return "截至今天"
+        }
+    }
     private var selectedIDs: Set<UUID> {
         guard batchMode, !selection.isEmpty else { return [] }
-        return selection.intersection(query.results(in:draft.document).matchingIDs)
+        return query.matchingIDs(in:draft.document,limitedTo:selection)
     }
     private var exportSelection: Set<UUID>? { batchMode && !selection.isEmpty ? selection : nil }
     private var exportEntries: [NoteEntry] {
@@ -208,6 +241,9 @@ struct NoteEditor: View {
     private var allCollapsed: Bool { !foldable.isEmpty && foldable.isSubset(of:collapsed) }
 
     var body: some View {
+        let query = query
+        let hasContentFilters = query.hasContentFilters
+        let showRowTags = searchPresented && (hasContentFilters || searchPeriod != .current)
         let results = query.results(in:draft.document,preserving:editingID,preservingIDs:pendingCompletionIDs)
         let entries = results.displayed
         let compactBatch = searchPresented && batchMode && state.noteEditorSize.height <= 360
@@ -215,6 +251,14 @@ struct NoteEditor: View {
             header.zIndex(10)
             if state.notesReadOnly {
                 Text("原始数据版本未知或已损坏，已保护数据。请导出 JSON 备份。").font(.caption).foregroundStyle(.red)
+            } else if draft.saveState == .failed {
+                HStack(spacing:6) {
+                    Image(systemName:"exclamationmark.triangle.fill").foregroundStyle(.orange)
+                    Text("小记未保存，草稿已保留在此窗口")
+                    Spacer(minLength:0)
+                    Button("重试保存") { draft.save() }
+                        .foregroundStyle(state.accent).accessibilityLabel("重试保存小记")
+                }.font(.caption).fixedSize(horizontal:false,vertical:true)
             }
             if searchPresented { searchBar(resultCount:results.matchingIDs.count) }
             if batchMode { bulkBar(matchingIDs:results.matchingIDs) }
@@ -224,8 +268,8 @@ struct NoteEditor: View {
                         if entries.isEmpty {
                             VStack(spacing:8) {
                                 Image(systemName:"text.book.closed").font(.system(size:25,weight:.ultraLight))
-                                Text(query.hasContentFilters ? "没有符合条件的小记" : "这个日期范围还没有小记").font(.system(size:13))
-                                if query.hasContentFilters {
+                                Text(hasContentFilters ? "没有符合条件的小记" : "这个日期范围还没有小记").font(.system(size:13))
+                                if hasContentFilters {
                                     clearContentFiltersButton
                                         .font(.system(size:11)).foregroundStyle(state.accent)
                                 }
@@ -237,7 +281,7 @@ struct NoteEditor: View {
                                 dayHeading(entry.date)
                                     .padding(.horizontal,8).padding(.top,index == 0 ? 2 : 14).padding(.bottom,4)
                             }
-                            row(entry,matches:results.matchingIDs.contains(entry.id)).transition(.opacity)
+                            row(entry,matches:results.matchingIDs.contains(entry.id),showTags:showRowTags).transition(.opacity)
                         }
                     }
                     .padding(.vertical,4)
@@ -283,7 +327,7 @@ struct NoteEditor: View {
                 batchMode = initiallyBatchMode
                 rangeAnchor = date; rangeStart = date; rangeEnd = date; dateScope = initialScope
                 searchPresented = initialSearch != nil || initialCompletion != .all
-                searchText = initialSearch ?? ""; searchAllDates = initiallySearchAllDates; completionFilter = initialCompletion
+                searchText = initialSearch ?? ""; searchPeriod = initiallySearchAllDates ? .all : .current; completionFilter = initialCompletion
                 dateNavigationHovered = initiallyHoveredDate
                 if let initialNotice { showNotice(initialNotice) }
             }
@@ -295,6 +339,7 @@ struct NoteEditor: View {
         }
         .onDisappear {
             activeView = false; deferredPresentation?.cancel(); deferredPresentation = nil
+            pendingWorkdayMove?.cancel(); pendingWorkdayMove = nil
             draft.finishEditing(editingID); hints.stop(); dateHoverTask?.cancel(); noticeDismissTask?.cancel(); clearCompletionFeedback()
             if state.activeNoteDraft === draft {
                 state.activeNoteDraft = nil; state.onNoteAdd = nil; state.onNoteFind = nil
@@ -317,7 +362,7 @@ struct NoteEditor: View {
         .onChange(of:state.notesFollowCalendarDate) { _ in followCalendarDate() }
         .onChange(of:tagID) { _ in finishEditing(); selection = []; clearCompletionFeedback() }
         .onChange(of:searchText) { _ in clearCompletionFeedback() }
-        .onChange(of:searchAllDates) { _ in preferredInsertionDate = nil; clearCompletionFeedback() }
+        .onChange(of:searchPeriod) { _ in preferredInsertionDate = nil; clearCompletionFeedback() }
         .onChange(of:completionFilter) { _ in clearCompletionFeedback() }
         .onChange(of:draft.document.tags.map(\.id)) { ids in if let tagID, !ids.contains(tagID) { self.tagID = nil } }
         .onChange(of:draft.document.entries.map(\.id)) { _ in
@@ -325,14 +370,15 @@ struct NoteEditor: View {
         }
         .onReceive(NotificationCenter.default.publisher(for:.NSUndoManagerDidUndoChange,object:draft.undo)) { _ in
             switch notice {
-            case .moved, .postponed: dismissNotice()
+            case .moved, .postponed, .checkingWorkdays: dismissNotice()
             default: break
             }
         }
         .sheet(isPresented:$tagForm) { tagFormView }
-        .sheet(isPresented:$movePicker) {
-            NoteMoveDatePicker(count:movingIDs.count,initialDate:movingDate,cancel:{ movePicker = false },apply:{ target in
-                movePicker = false; moveEntries(movingIDs,to:target)
+        .sheet(item:$moveRequest) { request in
+            NoteMoveDatePicker(count:request.ids.count,initialDate:request.date,cancel:{ moveRequest = nil },apply:{ target in
+                moveRequest = nil
+                moveEntries(request.ids,to:target)
             }).environmentObject(state)
         }
         .sheet(item:$deletingTag) { tag in deleteTagView(tag) }
@@ -375,9 +421,6 @@ struct NoteEditor: View {
             HStack(spacing:10) {
                 Text("小记").font(.system(size:17,weight:.semibold)).help(draft.saveStatus).accessibilityLabel("小记，" + draft.saveStatus)
                 dateNavigation
-                if draft.saveStatus.hasPrefix("保存失败") {
-                    Image(systemName:"exclamationmark.icloud").font(.system(size:10)).foregroundStyle(.orange).help(draft.saveStatus)
-                }
                 Spacer(minLength:0)
             }
             HStack(spacing:6) {
@@ -393,7 +436,10 @@ struct NoteEditor: View {
                     .popover(isPresented:$toolsExpanded,attachmentAnchor:.rect(.bounds),arrowEdge:.top) {
                         headerTools.padding(12).frame(width:220).background(palette.backing).environment(\.colorScheme,scheme)
                     }
-                Button { finishEditing(); if let close = state.onNoteClose { close() } else { dismiss() } } label: {
+                Button {
+                    if let close = state.onNoteClose { close() }
+                    else if draft.save() { dismiss() }
+                } label: {
                     Image(systemName:"xmark").font(.system(size:10)).frame(width:28,height:28)
                 }.foregroundStyle(.tertiary).help("关闭 · " + draft.saveStatus).keyboardShortcut(.cancelAction)
             }
@@ -423,7 +469,7 @@ struct NoteEditor: View {
         .frame(height:36).contentShape(Rectangle())
         .buttonStyle(NoteIconButtonStyle())
     }
-    private var supportsDateNavigation: Bool { dateScope == .day || dateScope == .week || dateScope == .month }
+    private var supportsDateNavigation: Bool { searchPeriod == .current && (dateScope == .day || dateScope == .week || dateScope == .month) }
     private var currentPeriodTitle: String { dateScope == .week ? "本周" : dateScope == .month ? "本月" : "今天" }
     private var periodUnit: String { dateScope == .week ? "周" : dateScope == .month ? "月" : "天" }
     private var isCurrentPeriod: Bool { dateRange.contains(state.engine.key(Date())) }
@@ -449,7 +495,7 @@ struct NoteEditor: View {
             .accessibilityHidden(true)
             .popover(isPresented:$rangePicker,attachmentAnchor:.rect(.bounds),arrowEdge:.top) {
                 NoteRangePicker(scope:dateScope,anchor:rangeAnchor,start:rangeStart,end:rangeEnd) { scope,anchor,start,end in
-                    finishEditing(); searchAllDates = false; selection = []
+                    finishEditing(); searchPeriod = .current; selection = []
                     dateScope = scope; rangeAnchor = anchor; rangeStart = start; rangeEnd = end; rangePicker = false
                 }.environmentObject(state)
             }
@@ -469,13 +515,13 @@ struct NoteEditor: View {
     }
     private func shiftDate(_ delta: Int) {
         guard let next = dateScope.shiftedAnchor(rangeAnchor,by:delta,calendar:state.engine.calendar) else { return }
-        finishEditing(); selection = []; searchAllDates = false; rangeAnchor = next
+        finishEditing(); selection = []; searchPeriod = .current; rangeAnchor = next
     }
     private func dayHeading(_ key: String) -> some View {
         let date = state.engine.supportedDate(from:key)
         let title = date.map {
             let sameYear = state.engine.calendar.isDate($0,equalTo:state.currentDay,toGranularity:.year)
-            return state.engine.format($0,sameYear ? "M月d日 EEEE" : "yyyy年M月d日 EEEE")
+            return state.engine.dayTitle($0,includingYear:!sameYear)
         } ?? key
         return Button {
             guard let date else { return }
@@ -496,13 +542,13 @@ struct NoteEditor: View {
     }
     private func followCalendarDate() {
         guard loaded, activeView, state.notesFollowCalendarDate else { return }
-        finishEditing(); closeTransientPopovers(); selection = []; searchAllDates = false
+        finishEditing(); closeTransientPopovers(); selection = []; searchPeriod = .current
         dateScope = .day; rangeAnchor = state.selected; rangeStart = state.selected; rangeEnd = state.selected
         preferredInsertionDate = nil
     }
     private func returnToCurrentPeriod() {
         guard supportsDateNavigation else { return }
-        finishEditing(); selection = []; searchAllDates = false; rangeAnchor = Date()
+        finishEditing(); selection = []; searchPeriod = .current; rangeAnchor = Date()
     }
     private var headerTools: some View {
         VStack(alignment:.leading,spacing:3) {
@@ -616,10 +662,10 @@ struct NoteEditor: View {
                 .foregroundStyle(.secondary).buttonStyle(NoteIconButtonStyle()).help("新建标签").accessibilityLabel("新建标签")
         }
     }
-    private func row(_ entry: NoteEntry,matches: Bool) -> some View {
+    private func row(_ entry: NoteEntry,matches: Bool,showTags: Bool) -> some View {
         NoteRow(entry:entry,tags:draft.document.tags,undo:draft.undo,
                 isEditing:editingID == entry.id,isCollapsed:collapsed.contains(entry.id),
-                batchMode:batchMode,isSelected:matches && selection.contains(entry.id),canSelect:matches,allDates:false,searchText:searchText,showTags:searchPresented && (query.hasContentFilters || searchAllDates),
+                batchMode:batchMode,isSelected:matches && selection.contains(entry.id),canSelect:matches,allDates:false,searchText:searchText,showTags:showTags,
                 edit:{ update in edit(entry.id,update:update) },
                 startEditing:{
                     collapsed.remove(entry.id)
@@ -643,7 +689,7 @@ struct NoteEditor: View {
         let count = selection.intersection(matchingIDs).count
         return HStack(spacing:12) {
             Button(count == matchingIDs.count && count > 0 ? "取消全选" : "全选") {
-                let currentIDs = query.results(in:draft.document).matchingIDs
+                let currentIDs = query.matchingIDs(in:draft.document)
                 selection = currentIDs.isSubset(of:selection) ? [] : currentIDs
             }.disabled(matchingIDs.isEmpty)
             Text("已选 \(count) 条").foregroundStyle(.secondary)
@@ -654,13 +700,20 @@ struct NoteEditor: View {
                     Button("今天") { requestMove(.today) }
                     Button("明天") { requestMove(.tomorrow) }
                     Button("顺延一天") { requestMove(.nextDay) }
+                    Button("顺延到下一工作日") { requestMove(.nextWorkday) }
                     Button("选择日期…") { requestMove(.custom) }
                 }
                 Menu("移至标签") {
                     Button("未归类") { bulk { $0.tagIDs = [] } }
                     ForEach(draft.document.tags) { tag in Button(tag.name) { bulk { $0.tagIDs = [tag.id] } } }
                 }
-                Button("删除…",role:.destructive) { pendingDelete = selectedIDs; confirmDelete = true }
+                Button("删除…",role:.destructive) {
+                    finishEditing()
+                    let ids = selectedIDs
+                    guard !ids.isEmpty else { return }
+                    pendingDelete = ids
+                    confirmDelete = true
+                }
             }.disabled(count == 0).fixedSize()
             Spacer()
             Button("完成") { batchMode = false; selection = [] }
@@ -733,6 +786,7 @@ struct NoteEditor: View {
     }
     private func requestMove(_ destination: NoteMoveDestination,entryID: UUID? = nil) {
         guard !state.notesReadOnly else { return }
+        if pendingWorkdayMove != nil { dismissNotice() }
         finishEditing()
         let ids = entryID.map { Set([$0]) } ?? selectedIDs
         let existing = ids.intersection(Set(draft.document.entries.map(\.id)))
@@ -742,18 +796,68 @@ struct NoteEditor: View {
         case .tomorrow:
             if let tomorrow = state.engine.calendar.date(byAdding:.day,value:1,to:Date()) { moveEntries(existing,to:tomorrow) }
         case .nextDay:
-            var move: (count: Int, commonDay: Date?)?
-            draft.change { move = $0.postponeWithDestination(existing,engine:state.engine) }
-            guard let move else { showNotice(.postponed(nil)); return }
-            clearCompletionFeedback()
-            selection.subtract(existing)
-            if let day = move.commonDay { showNotice(.moved(day,move.count)) }
-            else { showNotice(.postponed(move.count)) }
+            if !postpone(existing,workday:false) { showNotice(.postponed("日期无法顺延，已保留原日期")) }
+        case .nextWorkday:
+            if !postpone(existing,workday:true) { loadWorkdaysAndRetry(existing,batch:entryID == nil) }
         case .custom:
-            movingIDs = existing
-            let parts = draft.document.entries.first(where:{ existing.contains($0.id) })?.date.split(separator:"-").compactMap { Int($0) } ?? []
-            movingDate = parts.count == 3 ? state.engine.date(parts[0],parts[1],parts[2]) : Date()
-            movePicker = true
+            // Present the selection and its initial date together, including on the first opening.
+            guard let key = draft.document.entries.first(where:{ existing.contains($0.id) })?.date else { return }
+            let parts = key.split(separator:"-").compactMap { Int($0) }
+            let date = key.utf8.count == 10 && parts.count == 3
+                ? state.engine.calendar.date(from:DateComponents(year:parts[0],month:parts[1],day:parts[2],hour:12))
+                : nil
+            moveRequest = MoveRequest(ids:existing,date:date ?? state.currentDay)
+        }
+    }
+    private func postpone(_ ids: Set<UUID>,workday: Bool) -> Bool {
+        var move: (count: Int, commonDay: Date?)?
+        draft.change { document in
+            move = workday
+                ? document.postponeToNextWorkday(ids,holidays:state.holidays,engine:state.engine)
+                : document.postponeWithDestination(ids,engine:state.engine)
+        }
+        guard let move else { return false }
+        clearCompletionFeedback()
+        selection.subtract(ids)
+        if let day = move.commonDay { showNotice(.moved(day,move.count)) }
+        else {
+            let action = workday ? "顺延到下一工作日" : "顺延一天"
+            showNotice(.postponed("已将 \(move.count) 条小记" + action))
+        }
+        return true
+    }
+    private func loadWorkdaysAndRetry(_ ids: Set<UUID>,batch: Bool) {
+        let original = draft.document.entries.filter { ids.contains($0.id) }
+        let engine = state.engine
+        var missingYears: Set<Int> = []
+        let invalid = NoteNotice.postponed("日期无法顺延，已保留原日期")
+        for key in Set(original.map(\.date)) {
+            guard let date = engine.supportedDate(from:key) else { showNotice(invalid); return }
+            switch state.holidays.calculateDate(from:date,adding:1,workDaysOnly:true,engine:engine) {
+            case .date: break
+            case .missingHolidayYear(let year): missingYears.insert(year)
+            case .outOfRange: showNotice(invalid); return
+            }
+        }
+        let unavailable = NoteNotice.postponed("调休数据不足，已保留原日期")
+        guard !missingYears.isEmpty else { showNotice(invalid); return }
+        let originalQuery = query
+        showNotice(.checkingWorkdays)
+        pendingWorkdayMove = Task { @MainActor [missingYears] in
+            await state.ensureHolidayYears(missingYears)
+            guard !Task.isCancelled else { return }
+            pendingWorkdayMove = nil
+            guard activeView, state.activeNoteDraft === draft,
+                  draft.editorWindow?.isVisible == true else { dismissNotice(); return }
+            guard !state.notesReadOnly, editingID == nil, !modalPresented, query == originalQuery,
+                  !batch || selectedIDs == ids,
+                  draft.document.entries.filter({ ids.contains($0.id) }) == original else {
+                showNotice(.postponed("小记或筛选已变化，请重新顺延"))
+                return
+            }
+            guard missingYears.isSubset(of:state.holidays.coveredYears) else { showNotice(unavailable); return }
+            // A newly loaded holiday at year-end can make the next year necessary as well.
+            if !postpone(ids,workday:true) { loadWorkdaysAndRetry(ids,batch:batch) }
         }
     }
     private func moveEntries(_ ids: Set<UUID>,to target: Date) {
@@ -765,20 +869,23 @@ struct NoteEditor: View {
         showNotice(.moved(target,count))
     }
     private func showMovedDate(_ target: Date) {
-        finishEditing(); searchFocused = false; searchAllDates = false
+        finishEditing(); searchFocused = false; searchPeriod = .current
         searchText = ""; completionFilter = .all; selection = []
         dateScope = .day; rangeAnchor = target
         dismissNotice()
     }
     private func showNotice(_ value: NoteNotice) {
+        pendingWorkdayMove?.cancel(); pendingWorkdayMove = nil
         noticeDismissTask?.cancel()
         withAnimation(reducedMotion ? nil : .easeOut(duration:0.18)) { notice = value }
+        if case .checkingWorkdays = value { return }
         noticeDismissTask = Task { @MainActor in
             do { try await Task.sleep(nanoseconds:8_000_000_000) } catch { return }
             dismissNotice()
         }
     }
     private func dismissNotice() {
+        pendingWorkdayMove?.cancel(); pendingWorkdayMove = nil
         noticeDismissTask?.cancel(); noticeDismissTask = nil
         withAnimation(reducedMotion ? nil : .easeOut(duration:0.18)) { notice = nil }
     }
@@ -796,12 +903,17 @@ struct NoteEditor: View {
                 let title = state.engine.format(target,state.engine.calendar.isDate(target,equalTo:Date(),toGranularity:.year) ? "M月d日" : "yyyy年M月d日")
                 Text(count > 0 ? "已将 \(count) 条移至" + title : "小记已在" + title).lineLimit(1)
                 Button("查看") { showMovedDate(target) }.foregroundStyle(state.accent)
-            case .postponed(let count):
-                Text(count.map { "已将 \($0) 条小记顺延一天" } ?? "日期无法顺延，已保留原日期")
-                    .lineLimit(2)
+            case .checkingWorkdays:
+                Text("正在检查调休数据…")
+            case .postponed(let message):
+                Text(message).lineLimit(2)
             }
-            Button { dismissNotice() } label: { Image(systemName:"xmark").font(.system(size:9)).foregroundStyle(.secondary) }
-                .accessibilityLabel("收起提示")
+            if case .checkingWorkdays = value {
+                Button("取消") { dismissNotice() }.foregroundStyle(state.accent)
+            } else {
+                Button { dismissNotice() } label: { Image(systemName:"xmark").font(.system(size:9)).foregroundStyle(.secondary) }
+                    .accessibilityLabel("收起提示")
+            }
         }.font(.system(size:11)).buttonStyle(.plain).padding(.horizontal,12).padding(.vertical,10)
             .background(.regularMaterial,in:Capsule())
             .overlay { Capsule().stroke(.primary.opacity(0.06),lineWidth:0.5) }
@@ -814,7 +926,7 @@ struct NoteEditor: View {
                 TextField("搜索小记内容",text:Binding(get:{ searchText },set:{ value in finishEditing(); selection = []; searchText = value }))
                     .textFieldStyle(.plain).focused($searchFocused).accessibilityLabel("搜索小记内容")
                     .onExitCommand { closeSearch() }
-                if !searchText.isEmpty || completionFilter != .all || searchAllDates {
+                if !searchText.isEmpty || completionFilter != .all || searchPeriod != .current {
                     Text("\(resultCount) 条").font(.system(size:10)).foregroundStyle(.secondary).fixedSize()
                 }
                 if !searchText.isEmpty {
@@ -823,11 +935,18 @@ struct NoteEditor: View {
                     }.help("清除关键词").accessibilityLabel("清除搜索关键词")
                 }
                 Menu {
-                    Picker("日期范围",selection:Binding(get:{ searchAllDates ? "all" : "current" },set:{ value in
-                        finishEditing(); selection = []; searchAllDates = value == "all"
+                    Button("截至今天未完成") {
+                        finishEditing(); selection = []
+                        searchPeriod = .throughToday
+                        completionFilter = .incomplete
+                    }
+                    Divider()
+                    Picker("日期范围",selection:Binding(get:{ searchPeriod },set:{ value in
+                        finishEditing(); selection = []; searchPeriod = value
                     })) {
-                        Text("当前日期范围").tag("current")
-                        Text("全部日期").tag("all")
+                        Text("当前日期范围").tag(SearchPeriod.current)
+                        Text("全部日期").tag(SearchPeriod.all)
+                        Text("截至今天").tag(SearchPeriod.throughToday)
                     }
                     Divider()
                     Picker("完成状态",selection:Binding(get:{ completionFilter },set:{ value in
@@ -839,17 +958,17 @@ struct NoteEditor: View {
                     clearContentFiltersButton
                 } label: {
                     Image(systemName:"line.3.horizontal.decrease.circle").font(.system(size:15))
-                        .foregroundStyle(searchAllDates || completionFilter != .all ? state.accent : Color.secondary)
+                        .foregroundStyle(searchPeriod != .current || completionFilter != .all ? state.accent : Color.secondary)
                         .frame(width:22,height:22)
                 }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
                     .help("筛选日期范围与完成状态").accessibilityLabel("搜索筛选条件")
                 Button { closeSearch() } label: { Image(systemName:"xmark").font(.system(size:10)).frame(width:20,height:22) }
                     .help("收起搜索并清除筛选").accessibilityLabel("收起搜索并清除筛选")
             }
-            if searchAllDates || completionFilter != .all {
+            if searchPeriod != .current || completionFilter != .all {
                 HStack(spacing:6) {
-                    if searchAllDates {
-                        searchChip("全部日期") { finishEditing(); searchAllDates = false; selection = [] }
+                    if searchPeriod != .current {
+                        searchChip(rangeTitle) { finishEditing(); searchPeriod = .current; selection = [] }
                     }
                     if completionFilter != .all {
                         searchChip(completionFilter.title) { finishEditing(); completionFilter = .all; selection = [] }
@@ -869,7 +988,7 @@ struct NoteEditor: View {
                 .background(.primary.opacity(0.045),in:Capsule())
         }.buttonStyle(.plain).help("清除“" + title + "”筛选").accessibilityLabel("清除“" + title + "”筛选")
     }
-    private var modalPresented: Bool { tagForm || movePicker || exportRequest != nil || deletingTag != nil || confirmDelete }
+    private var modalPresented: Bool { tagForm || moveRequest != nil || exportRequest != nil || deletingTag != nil || confirmDelete }
     private func closeTransientPopovers() {
         deferredPresentation?.cancel(); deferredPresentation = nil
         toolsExpanded = false; tagsExpanded = false; rangePicker = false; insertionPicker = false
@@ -902,7 +1021,7 @@ struct NoteEditor: View {
     private func closeSearch() {
         deferredPresentation?.cancel(); deferredPresentation = nil
         finishEditing(); searchFocused = false; searchPresented = false
-        searchText = ""; searchAllDates = false; completionFilter = .all; selection = []
+        searchText = ""; searchPeriod = .current; completionFilter = .all; selection = []
     }
     private var clearContentFiltersButton: some View {
         Button("清除关键词和状态筛选") {
@@ -918,7 +1037,7 @@ struct NoteEditor: View {
                 Text("标签：" + tag.name).font(.system(size:11)).foregroundStyle(.secondary)
             }
             if query.hasContentFilters {
-                Text("新增时清除关键词和状态筛选，方便继续编辑。")
+                Text("保留当前筛选，结束编辑后隐藏不匹配的小记。")
                     .font(.system(size:11)).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
             }
             HStack {
@@ -956,15 +1075,19 @@ struct NoteEditor: View {
         presentAfterClosingPopovers {
             guard effectiveRange.contains(entry.date), !state.notesReadOnly else { return }
             clearCompletionFeedback()
-            searchFocused = false; searchText = ""; completionFilter = .all; selection = []
+            searchFocused = false; selection = []
             draft.change { $0.entries.append(entry) }; editingID = entry.id; appendedID = entry.id
         }
     }
     private func continueEntry(_ id: UUID) {
         guard let next = draft.document.continuation(after:id) else { return }
+        guard draft.flush() else {
+            (draft.editorWindow?.firstResponder as? GrowingNoteTextView)?.resetContinuation()
+            return
+        }
         let parts = next.date.split(separator:"-").compactMap { Int($0) }
         if parts.count == 3 { preferredInsertionDate = state.engine.date(parts[0],parts[1],parts[2]) }
-        draft.flush(); appendEntry(next)
+        appendEntry(next)
     }
     private func edit(_ id: UUID,update: (inout NoteEntry) -> Void) {
         guard !state.notesReadOnly, let original = draft.document.entries.first(where:{ $0.id == id }) else { return }
@@ -982,7 +1105,9 @@ struct NoteEditor: View {
     }
     private func bulk(_ update: (inout NoteEntry) -> Void) {
         guard !state.notesReadOnly else { return }
+        draft.commitEditorText()
         let ids = selectedIDs
+        guard !ids.isEmpty else { return }
         var changed: [NoteEntry] = []
         draft.change { doc in
             for i in doc.entries.indices where ids.contains(doc.entries[i].id) {

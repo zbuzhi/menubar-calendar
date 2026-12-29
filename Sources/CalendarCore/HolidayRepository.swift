@@ -15,7 +15,12 @@ public struct HolidayYearRecord: Codable {
     public var outcome = "尚未检查"
     public var summary: String {
         let f = DateFormatter(); f.dateFormat = "M月d日"; f.timeZone = TimeZone(identifier:"Asia/Shanghai")
-        let local = !entries.isEmpty && outcome == "暂时无法更新" ? " · 使用本地缓存" : ""
+        let local: String
+        if !complete && HolidayCalendar.supportedYears.contains(year) {
+            local = " · 使用内置安排"
+        } else {
+            local = !entries.isEmpty && outcome == "暂时无法更新" ? " · 使用本地缓存" : ""
+        }
         let detail = complete ? " · \(version ?? provider)" : ""
         return "\(year)年 · \(outcome)\(detail)\(local) · \(f.string(from:nextCheck))再检查"
     }

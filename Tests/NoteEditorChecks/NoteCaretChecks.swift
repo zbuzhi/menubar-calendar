@@ -93,6 +93,35 @@ import SwiftUI
     print("FAIL binding refresh during input",word,inputView.string,inputView.selectedRange()); failures += 1
    }
   }
+  // Resigning first responder and textDidEndEditing can both commit the same composition.
+  let staleSnapshot = inputSaved
+  inputView.commit = { value in
+   snapshot = staleSnapshot
+   refreshDuringInput?()
+   if inputView.string != value { print("FAIL old snapshot restored while committing"); failures += 1 }
+   if inputCoordinator.parent.text != value { inputCoordinator.parent.text = value }
+  }
+  let composition = "输入法完成"
+  let committed = staleSnapshot + composition
+  inputView.setSelectedRange(NSRange(location:inputSaved.utf16.count,length:0))
+  inputView.setMarkedText(composition,selectedRange:NSRange(location:composition.utf16.count,length:0),
+                          replacementRange:NSRange(location:NSNotFound,length:0))
+  if !inputView.hasMarkedText() || inputView.string != committed { print("FAIL marked input"); failures += 1 }
+  for attempt in 1...2 {
+   inputView.commitText()
+   if inputView.hasMarkedText() || inputView.string != committed || inputSaved != committed {
+    print("FAIL binding refresh during commit",attempt,inputView.string,inputSaved); failures += 1
+   }
+  }
+  var endedWithCurrentText = false
+  inputView.didEnd = {
+   snapshot = staleSnapshot
+   refreshDuringInput?()
+   endedWithCurrentText = inputView.string == committed
+  }
+  if !inputView.resignFirstResponder() || !endedWithCurrentText { print("FAIL snapshot refresh on focus loss"); failures += 1 }
+  inputView.didEnd = nil
+  inputView.commit = nil
   snapshot = "撤销后的内容"
   inputCoordinator.synchronizeText(inputView)
   if inputView.string != snapshot { print("FAIL external text update"); failures += 1 }

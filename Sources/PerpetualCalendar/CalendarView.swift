@@ -6,8 +6,7 @@ struct CalendarView: View {
     var heightOverride: CGFloat? = nil
     @EnvironmentObject var state: AppState
     @Environment(\.accessibilityReduceMotion) var reduceMotion
-    @LocalState<Bool> private var showJump = false
-    @LocalState<Date> private var jump = Date()
+    @Environment(\.colorScheme) private var scheme
     private var calendar: Calendar { state.engine.calendar }
     private var width: CGFloat { embedded ? state.calendarWidth : CalendarMetrics.panelWidth }
     var body: some View {
@@ -60,9 +59,8 @@ struct CalendarView: View {
             }
         }
         .fontWeight(state.usesBoldText ? .bold : nil)
-        .tint(state.accent).preferredColorScheme(state.colorScheme)
+        .tint(state.calendarInk(scheme:scheme)).preferredColorScheme(state.colorScheme)
         .animation(reduceMotion ? nil : .easeInOut(duration:0.15),value:state.toast)
-        .onChange(of:state.calendarSession) { _ in showJump = false }
         .environment(\.calendar,calendar)
         .environment(\.timeZone,calendar.timeZone)
     }
@@ -76,27 +74,31 @@ struct CalendarView: View {
         },width:max(1,width - CalendarMetrics.gridInset * 2))
         .id(state.calendarSession)
     }
+    private var jumpReference: Date {
+        let samePage = calendar.isDate(state.selected,equalTo:state.month,toGranularity:state.annual ? .year : .month)
+        return calendar.startOfDay(for:samePage ? state.selected : state.month)
+    }
     private var header: some View {
         HStack(spacing:8) {
             Button {
-                jump = calendar.isDate(state.selected,equalTo:state.month,toGranularity:state.annual ? .year : .month)
-                    ? calendar.startOfDay(for:state.selected) : state.month
-                showJump.toggle()
+                state.calendarDetail = state.calendarDetail == .jump ? nil : .jump
             } label: {
                 HStack(spacing:4) {
                     Text(state.engine.format(state.month,state.annual ? "yyyy年" : "yyyy年 M月"))
                         .font(.system(size:23,weight:.semibold)).lineLimit(1).minimumScaleFactor(0.65)
                     Image(systemName:"chevron.down").font(.caption2).foregroundStyle(.secondary)
                 }
-            }.buttonStyle(.plain).help("跳到指定日期")
+            }.buttonStyle(.plain).help(state.settingsPresented ? "跳到指定日期" : "跳到指定日期（⌘J）")
             .accessibilityLabel("跳到指定日期")
             .accessibilityValue(state.engine.format(state.month,state.annual ? "yyyy年" : "yyyy年M月"))
-            .popover(isPresented:$showJump) {
-                CalendarJumpPicker(initialDate:jump,engine:state.engine) { date in
+            .popover(isPresented:state.presenting(.jump)) {
+                CalendarJumpPicker(initialDate:jumpReference,state:state) { date in
+                    state.calendarDetail = nil
                     state.jump(to:date)
-                    showJump = false
                 }
+                .onExitCommand { state.calendarDetail = nil }
             }
+            .onDisappear { state.dismiss(.jump) }
             Spacer(minLength:0)
             pageButton(-1)
             Button("今天") { state.today() }.font(.caption)
@@ -119,7 +121,7 @@ struct CalendarView: View {
             } else { Spacer(minLength:0) }
             Button {
                 if state.comparison { state.comparison = false } else { state.showComparison() }
-            } label: { Image(systemName:"arrow.left.arrow.right") }.help("日期对比")
+            } label: { Image(systemName:"arrow.left.arrow.right") }.help("日期对比与推算")
                 .accessibilityLabel("日期对比")
                 .accessibilityValue(state.comparison ? "已展开" : "已收起")
             Button { state.pinned.toggle(); state.onPin?() } label: { Image(systemName:state.pinned ? "pin.fill" : "pin") }
@@ -137,6 +139,8 @@ struct CalendarView: View {
         }
     }
     private func miniMonth(_ month: Int) -> some View {
+        let accent = state.calendarInk(scheme:scheme)
+        let restInk = state.calendarInk("rose",scheme:scheme)
         let date = state.engine.date(state.selectedYear,month,1)
         let days = state.engine.monthDays(date,mondayFirst:state.preferences.mondayFirst)
         return Button { state.month = date; state.annual = false } label: {
@@ -151,99 +155,23 @@ struct CalendarView: View {
                         let same = state.engine.calendar.component(.month,from:day) == month
                         let selected = same && calendar.isDate(day,inSameDayAs:state.selected)
                         let today = same && calendar.isDate(day,inSameDayAs:state.currentDay)
+                        let key = state.engine.key(day)
+                        let holiday = state.preferences.holidays ? state.holidays.entries[key] : nil
+                        let rest = holiday.map { $0.status == .rest } ?? calendar.isDateInWeekend(day)
                         Text(same ? String(calendar.component(.day,from:day)) : " ")
                             .font(.system(size:7,weight:today || selected ? .semibold : .regular))
-                            .foregroundStyle(selected ? .white : today ? state.accent : calendar.isDateInWeekend(day) ? .red : .primary)
+                            .foregroundStyle(selected ? .white : today ? accent : rest ? restInk : .primary)
                             .frame(maxWidth:.infinity)
                             .background { if selected { RoundedRectangle(cornerRadius:3).fill(state.selectionColor) } }
                             .overlay(alignment:.bottom) {
-                                if same && state.hasNotes(on:state.engine.key(day)) {
-                                    Circle().fill(selected ? .white : state.accent).frame(width:2,height:2).offset(y:3)
+                                if same && state.hasNotes(on:key) {
+                                    Circle().fill(selected ? .white : accent).frame(width:2,height:2).offset(y:3)
                                 }
                             }
                     }
                 }.frame(height:80,alignment:.top)
             }.padding(8).background(.primary.opacity(0.035),in:RoundedRectangle(cornerRadius:9))
-        }.buttonStyle(.plain).accessibilityLabel("\(state.selectedYear)年\(month)月").accessibilityHint("打开月历")
-    }
-}
-
-struct CalendarDateComparison: View {
-    @EnvironmentObject private var state: AppState
-
-    var body: some View {
-        let start = state.selected
-        let end = state.comparisonDate
-        let days = abs(state.engine.days(from:start,to:end))
-        let work = state.holidays.workDays(from:start,to:end,engine:state.engine)
-        let startText = "起点：" + state.engine.key(start)
-        let intervalText = "相差 \(days) 天 · \(days/7) 周 \(days%7) 天"
-        let workText = work.map { "其中 \($0) 个工作日（不含较早日期）" } ?? "部分年份调休未收录，无法准确计算工作日"
-        return VStack(alignment:.leading,spacing:9) {
-            HStack {
-                Text("日期对比").font(.headline)
-                Spacer()
-                Button {
-                    let endText = "终点：" + state.engine.key(end)
-                    state.copyText([startText,endText,intervalText,workText].joined(separator:"\n"))
-                } label: { Image(systemName:"doc.on.doc") }
-                    .buttonStyle(.borderless).help("复制日期对比结果").accessibilityLabel("复制日期对比结果")
-                Button { state.comparison = false } label: { Image(systemName:"xmark") }
-                    .buttonStyle(.plain).help("关闭日期对比").accessibilityLabel("关闭日期对比")
-            }
-            Text(startText).font(.caption)
-            DatePicker("终点",selection:$state.comparisonDate,in:state.engine.supportedDates,displayedComponents:.date)
-            Text(intervalText).font(.system(size:13,weight:.medium))
-            Text(workText).font(.caption).foregroundStyle(.secondary)
-        }.surface()
-    }
-}
-
-private struct CalendarJumpPicker: View {
-    let initialDate: Date
-    let engine: CalendarEngine
-    let onJump: (Date) -> Void
-    @LocalState private var text: String
-    @LocalState private var showsError = false
-    @FocusState private var inputFocused: Bool
-
-    init(initialDate: Date, engine: CalendarEngine, onJump: @escaping (Date) -> Void) {
-        self.initialDate = initialDate
-        self.engine = engine
-        self.onJump = onJump
-        _text = LocalState(initialValue:engine.key(initialDate))
-    }
-
-    var body: some View {
-        VStack(alignment:.leading,spacing:12) {
-            Text("跳转日期 · 1901—2100").font(.headline)
-            TextField("yyyy-MM-dd",text:Binding(get:{ text },set:{ text = $0; showsError = false }))
-                .textFieldStyle(.roundedBorder).focused($inputFocused)
-                .accessibilityLabel("输入日期").accessibilityHint("使用 yyyy-MM-dd 格式，例如 2028-02-29")
-                .onSubmit(submit)
-            if showsError {
-                Text("请输入 1901—2100 年内的有效日期，例如 2028-02-29。")
-                    .font(.caption).foregroundStyle(.red).fixedSize(horizontal:false,vertical:true)
-            }
-            DatePicker("选择日期",selection:Binding(
-                get:{ engine.supportedDate(from:text) ?? initialDate },
-                set:{ text = engine.key($0); showsError = false }
-            ),in:engine.supportedDates,displayedComponents:.date)
-            HStack {
-                Spacer()
-                Button("前往",action:submit).keyboardShortcut(.defaultAction)
-            }
-        }
-        .padding(20).frame(width:300)
-        .onAppear { inputFocused = true }
-    }
-    private func submit() {
-        guard let date = engine.supportedDate(from:text) else {
-            showsError = true
-            inputFocused = true
-            return
-        }
-        onJump(date)
+        }.buttonStyle(.plain).accessibilityLabel(state.engine.format(date,"yyyy年M月")).accessibilityHint("打开月历")
     }
 }
 

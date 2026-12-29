@@ -134,6 +134,12 @@ struct SettingsView: View {
             section("月历") {
                 Toggle("农历",isOn:$state.preferences.lunar)
                 Toggle("节日名称",isOn:$state.preferences.festivals)
+                Toggle("数九",isOn:Binding(get:{ state.preferences.showWinterNine ?? true },
+                                        set:{ state.preferences.showWinterNine = $0 }))
+                    .help("从冬至当天起，每九天为一九，共八十一天")
+                Toggle("三伏天",isOn:Binding(get:{ state.preferences.showSanFu ?? true },
+                                          set:{ state.preferences.showSanFu = $0 }))
+                    .help("月历标出初伏、中伏、末伏首日，选中日期查看每日进度")
                 Toggle("放假与补班",isOn:$state.preferences.holidays)
                 labeled("一周开始于") { JellySegments("一周开始于",selection:$state.preferences.mondayFirst,options:[("周一",true),("周日",false)]) }
             }
@@ -210,23 +216,31 @@ struct SettingsView: View {
                 HStack { Text("展开 / 收起"); Spacer(); Text("⌃⌥空格").foregroundStyle(palette.secondary) }.font(.system(size:12))
             }
             section("小记") {
-                HStack { Text("已保存 \(state.noteDocument.entries.count) 条 · \(Set(state.noteDocument.entries.map(\.date)).count) 天").font(.system(size:12)); Spacer(); Button("导出备份…") { state.exportNotes() } }
+                Text("已保存 \(state.noteDocument.entries.count) 条 · \(Set(state.noteDocument.entries.map(\.date)).count) 天").font(.system(size:12))
+                HStack {
+                    Button("导出备份…") { state.exportNotes() }
+                    NoteRecoveryButton()
+                }
             }
             DisclosureGroup("历法、假期与数据说明",isExpanded:$dataInfo) {
                 VStack(alignment:.leading,spacing:10) {
                     Text("支持 1901—2100 年；日期与时钟统一使用北京时间。设置和小记只保存在本机。")
-                    Text("内置 2026 年调休；从自维护 GitHub 仓库更新，每 7 天检查索引，仅下载有变化的年度文件。数据按国务院通知人工整理，非官方服务，以官方最新公告为准。不上传设置或小记。")
+                    Text(AppState.builtInHolidays + "。每 7 天检查自维护的 GitHub 仓库，仅下载有变化的年度文件。安排按国务院办公厅通知整理，以最新公告为准。不会上传设置或小记。")
                     Link("节假日数据仓库",destination:HolidayRepository.sourceURL)
                     Link("数据许可（MIT）",destination:HolidayRepository.sourceURL.appendingPathComponent("blob/main/LICENSE"))
-                    Link("官方放假安排",destination:URL(string:HolidayCalendar.source)!)
-                    Text("节气采用太阳视黄经近似模型，月相采用平均朔望月模型，均不作为精密天文预报。")
+                    ForEach(HolidayCalendar.supportedYears.sorted(),id:\.self) { year in
+                        if let source = HolidayCalendar.sources[year] {
+                            Link(String(year) + " 年放假安排通知",destination:source)
+                        }
+                    }
+                    Text("节气依据离线星历估算，临近午夜的远期日期可能有一天差异。月相按当天北京时间归属，月龄和亮面取正午估算值。")
                     Text("先将应用放在固定位置，再开启登录自启。")
                 }.font(.system(size:11)).foregroundStyle(palette.secondary).padding(.top,10)
             }.font(.system(size:11)).modifier(SettingsCard()).animation(motion,value:dataInfo)
             HStack {
                 Text(AppBrand.name + " " + SoftwareUpdater.version).font(.system(size:10)).foregroundStyle(palette.secondary)
                 Spacer()
-                Button("退出") { state.activeNoteDraft?.save(); NSApp.terminate(nil) }
+                Button("退出") { NSApp.terminate(nil) }
             }.padding(.top,5)
         }
     }
@@ -272,9 +286,13 @@ struct FormatEditor: View {
     @LocalState<Bool> private var templateExpanded = false
     @LocalState<Bool> private var favoritesExpanded = false
     @LocalState<Bool> private var allPresets = false
-    private var recommendedPresets: [(String,String)] {
+    @LocalState<(before: String, applied: String)?> private var lastPreset = nil
+    @Environment(\.colorScheme) private var scheme
+    private var visiblePresets: [(String,String)] {
         let indices = target == "clock" ? [9,10,8,1] : target == "copy" ? [1,2,3,11] : [0,1,7,12]
-        return indices.map { DateFormats.presets[$0] }
+        let common = allPresets ? DateFormats.presets : indices.map { DateFormats.presets[$0] }
+        guard target == "menu" else { return common }
+        return [("默认菜单栏",DateFormats.defaultMenuTemplate),("数九与三伏",DateFormats.seasonMenuTemplate)] + common
     }
     private var motion: Animation? { reduced ? nil : .spring(response:0.28,dampingFraction:0.82) }
     var body: some View {
@@ -292,8 +310,9 @@ struct FormatEditor: View {
             DisclosureGroup("个人预设与复制收藏",isExpanded:$favoritesExpanded) { favoritesEditor.padding(.top,10) }
                 .font(.system(size:12)).animation(motion,value:favoritesExpanded)
         }.onAppear { reload() }
-        .onChange(of:target) { _ in editingID = nil; dragged = nil; reload() }
+        .onChange(of:target) { _ in editingID = nil; dragged = nil; lastPreset = nil; reload() }
         .onChange(of:template.wrappedValue) { value in
+            if let lastPreset, value != lastPreset.applied { self.lastPreset = nil }
             if parts.map(\.value).joined() != value { reload() }
         }
     }
@@ -305,9 +324,15 @@ struct FormatEditor: View {
             VStack(alignment:.leading,spacing:7) {
                 Text("实时预览 · 北京时间").font(.caption).foregroundStyle(.secondary)
                 let preview = state.render(value,at:context.date)
+                let seasonal = value == DateFormats.seasonMenuTemplate
                 Text(preview.trimmingCharacters(in:.whitespaces).isEmpty ? "当前格式无内容" : preview)
                     .font(.system(size:20,weight:.semibold,design:.monospaced))
+                    .lineLimit(seasonal ? 1 : nil).minimumScaleFactor(seasonal ? 0.65 : 1)
                     .textSelection(.enabled).frame(maxWidth:.infinity,minHeight:32)
+                if seasonal {
+                    Text("仅在数九或三伏期间显示当天进度，其余时间保留日期和时间。")
+                        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
+                }
             }.modifier(SettingsCard())
         }
     }
@@ -353,14 +378,48 @@ struct FormatEditor: View {
             }
     }
     private var presetGrid: some View {
-            VStack(alignment:.leading,spacing:10) {
-                Text("常用样式").font(.system(size:11,weight:.medium)).foregroundStyle(.secondary)
-                LazyVGrid(columns:[GridItem(.flexible()),GridItem(.flexible())],alignment:.leading,spacing:8) {
-                    ForEach(allPresets ? DateFormats.presets : recommendedPresets,id:\.0) { name, value in Button { template.wrappedValue = value; reload() } label: { VStack(alignment:.leading,spacing:3) { Text(name).font(.caption); Text(state.render(value,at:Date())).font(.system(size:10)).foregroundStyle(.secondary).lineLimit(1).minimumScaleFactor(0.7) }.frame(maxWidth:.infinity,alignment:.leading).padding(7).background { if template.wrappedValue == value { RoundedRectangle(cornerRadius:6).fill(state.accent.opacity(0.14)).matchedGeometryEffect(id:"preset",in:presetSelection) } else { RoundedRectangle(cornerRadius:6).fill(.primary.opacity(0.035)) } } }.buttonStyle(.plain) }
+        let accent = state.calendarInk(scheme:scheme)
+        return VStack(alignment:.leading,spacing:10) {
+            HStack {
+                Text("常用样式").fontWeight(.medium).foregroundStyle(.secondary)
+                Spacer()
+                if let lastPreset, lastPreset.applied == template.wrappedValue {
+                    Button("撤销选择") {
+                        template.wrappedValue = lastPreset.before
+                        self.lastPreset = nil
+                    }.buttonStyle(.plain).foregroundStyle(accent)
+                        .help("恢复上一次选择样式前的格式")
                 }
-                Button(allPresets ? "收起更多样式" : "更多样式…") { withAnimation(motion) { allPresets.toggle() } }
-                    .font(.system(size:11)).buttonStyle(.plain).foregroundStyle(state.accent)
-            }.modifier(SettingsCard()).animation(motion,value:template.wrappedValue)
+            }.font(.system(size:11))
+            LazyVGrid(columns:[GridItem(.flexible()),GridItem(.flexible())],alignment:.leading,spacing:8) {
+                ForEach(visiblePresets,id:\.0) { name, value in
+                    let selected = template.wrappedValue == value
+                    let preview = value == DateFormats.seasonMenuTemplate
+                        ? "例　三九第4天 / 中伏第8天" : state.render(value,at:Date())
+                    Button {
+                        guard !selected else { return }
+                        lastPreset = (template.wrappedValue,value)
+                        template.wrappedValue = value
+                    } label: {
+                        VStack(alignment:.leading,spacing:3) {
+                            Text(name).font(.caption)
+                            Text(preview).font(.system(size:10)).foregroundStyle(.secondary)
+                                .lineLimit(1).minimumScaleFactor(0.7)
+                        }.frame(maxWidth:.infinity,alignment:.leading).padding(7)
+                            .background {
+                                if selected {
+                                    RoundedRectangle(cornerRadius:6).fill(accent.opacity(0.14))
+                                        .matchedGeometryEffect(id:"preset",in:presetSelection)
+                                } else { RoundedRectangle(cornerRadius:6).fill(.primary.opacity(0.035)) }
+                            }
+                            .contentShape(Rectangle())
+                    }.buttonStyle(.plain).accessibilityLabel(name).accessibilityValue(preview)
+                        .accessibilityAddTraits(selected ? .isSelected : [])
+                }
+            }
+            Button(allPresets ? "收起更多样式" : "更多样式…") { withAnimation(motion) { allPresets.toggle() } }
+                .font(.system(size:11)).buttonStyle(.plain).foregroundStyle(accent)
+        }.modifier(SettingsCard()).animation(motion,value:template.wrappedValue)
     }
     private var favoritesEditor: some View {
             VStack(alignment:.leading,spacing:10) {

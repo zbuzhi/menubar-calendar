@@ -41,44 +41,95 @@ struct NoteRowProbe: View {
     }
     @MainActor static func main() throws {
         setbuf(stdout,nil)
-        let resultIndex = CommandLine.arguments.firstIndex(of:"--result-file")
-        let resultFile = resultIndex.flatMap { index in
-            CommandLine.arguments.indices.contains(index + 1) ? URL(fileURLWithPath:CommandLine.arguments[index + 1]) : nil
+        var options = Array(CommandLine.arguments.dropFirst())
+        var resultFile: URL?
+        if let option = options.firstIndex(of:"--result-file") {
+            guard options.indices.contains(option + 1) else { exit(2) }
+            resultFile = URL(fileURLWithPath:options[option + 1])
+            options.removeSubrange(option...option + 1)
         }
         var passed = false
         defer { if passed, let resultFile { try? Data("passed".utf8).write(to:resultFile,options:.atomic) } }
-        if CommandLine.arguments.contains("--verify-autosave") {
+        if options == ["--verify-autosave"] {
             let stored = AppState().noteDocument.entries.first?.text ?? ""
             precondition(stored.contains("保留的小记，追加"))
             print("PASS: autosaved text is readable in a separate process")
             passed = true
             return
         }
-        let app = NSApplication.shared
-        app.setActivationPolicy(.accessory)
-        app.finishLaunching()
-        let noteHandoff = CommandLine.arguments.contains("--verify-note-handoff")
-        let monthPaging = CommandLine.arguments.contains("--verify-month-paging")
-        let noteTags = CommandLine.arguments.contains("--verify-note-tags")
-        let display = CommandLine.arguments.contains("--verify-display")
-        let accessibility = CommandLine.arguments.contains("--verify-accessibility")
-        let convenience = CommandLine.arguments.contains("--verify-convenience")
-        if noteHandoff || monthPaging || noteTags || display || accessibility || convenience {
-            if convenience { try checkConvenience() }
-            if monthPaging { try checkMonthPaging() }
-            if noteTags { checkWrappedTagReorder() }
-            if accessibility { checkCalendarAccessibility() }
-            if noteHandoff { checkNoteWindowHandoff() }
-            if display {
+        // The Python launcher checks this same list before opening a window, then runs each
+        // requested group in its own process. Only an empty selection runs the main suite.
+        let focused: [String:@MainActor () throws -> Void] = [
+            "--verify-accessibility":checkCalendarAccessibility,
+            "--verify-calendar-colors":checkCalendarColors,
+            "--verify-calendar-export":checkCalendarExport,
+            "--verify-calendar-return":checkCalendarFromNoteGroup,
+            "--verify-convenience":checkConvenience,
+            "--verify-daily":{
+                try checkCachedHolidayYears()
+                try checkNoteRecoveryStorage()
+                checkCalendarCopies()
+                checkMakeupCountdown()
+                try checkWorkdayCoverage()
+                checkNoteReschedule()
+            },
+            "--verify-date-shortcuts":checkCalendarShortcuts,
+            "--verify-display":{
                 checkDisplayRegressions()
                 try checkNoteCalendarFollowing()
                 checkNoteSearchScroll()
                 try checkNoteExport()
-            }
+            },
+            "--verify-formats":{
+                checkStatusFormats(AppDelegate())
+                checkClockCopy()
+            },
+            "--verify-holiday-endpoints":checkHolidayEndpoints,
+            "--verify-holiday-input":checkHolidaySearch,
+            "--verify-holiday-plan":checkMakeupCountdown,
+            "--verify-holiday-settings":checkHolidaySettings,
+            "--verify-long-queries":checkLongDateQueries,
+            "--verify-month-paging":checkMonthPaging,
+            "--verify-moon":checkMoonOverview,
+            "--verify-note-handoff":checkNoteWindowHandoff,
+            "--verify-note-move":{ checkNoteReschedule(customDate:true) },
+            "--verify-note-tags":checkWrappedTagReorder,
+            "--verify-overviews":checkOverviews,
+            "--verify-season-days":checkSeasonDayInput,
+            "--verify-season-endpoints":checkSeasonEndpoints,
+            "--verify-season-menu":checkSeasonMenu,
+            "--verify-season-span":checkSeasonSpan,
+            "--verify-solar-terms":checkTermBoundaries,
+            "--verify-workday-coverage":{
+                try checkWorkdayCoverage()
+                try checkCachedHolidayYears()
+            },
+            "--verify-workday-search":checkWorkdaySearch
+        ]
+        if options == ["--list"] {
+            print(focused.keys.sorted().joined(separator:"\n"))
+            return
+        }
+        guard options.isEmpty || (options.count == 1 && focused[options[0]] != nil) else {
+            print("Expected a single interface group. Use check-interface.py --list for all options.")
+            exit(2)
+        }
+        let app = NSApplication.shared
+        app.setActivationPolicy(.accessory)
+        app.finishLaunching()
+        if let option = options.first, let check = focused[option] {
+            print("Running \(option)")
+            try check()
             passed = true
             return
         }
         checkCalendarAccessibility()
+        checkCalendarColors()
+        checkSeasonMenu()
+        checkSeasonDayInput()
+        checkHolidaySearch()
+        checkWorkdaySearch()
+        checkLongDateQueries()
         // Keep checks outside a main-queue callback so nested AppKit loops can run autosave tasks.
         try runChecks(app)
         try checkMonthPaging()
@@ -88,14 +139,28 @@ struct NoteRowProbe: View {
         checkNoteSearchScroll()
         checkNoteDisclosure()
         try checkRefraction()
-        try checkConvenience()
         passed = true
+    }
+    @MainActor static func checkOverviews() throws {
+        checkMoonOverview()
+        checkSeasonSpan()
+        checkSeasonEndpoints()
+        try checkTermBoundaries()
+        checkHolidayEndpoints()
     }
     @MainActor static func checkConvenience() throws {
         checkNoteCommandHints()
         checkCalendarFromNoteGroup()
+        checkCalendarShortcuts()
+        checkMakeupCountdown()
+        checkHolidaySettings()
         checkCalendarCopies()
+        try checkWorkdayCoverage()
+        try checkCalendarExport()
+        try checkCachedHolidayYears()
+        try checkNoteRecoveryStorage()
         try checkNoteCopies()
+        checkNoteReschedule(customDate:true)
         checkNoteReschedule()
     }
     @MainActor static func launchForChecks(_ delegate: AppDelegate) {
@@ -136,15 +201,237 @@ struct NoteRowProbe: View {
         return result!
     }
 
-    @MainActor static func capture(_ name: String, in window: NSWindow) {
+    @MainActor static func capture(_ name: String, in window: NSWindow, backing: NSColor? = nil) {
         guard let output = ProcessInfo.processInfo.environment["CALENDAR_NOTE_TEST_OUTPUT"],
               let view = window.contentView else { return }
         view.layoutSubtreeIfNeeded()
         guard let bitmap = view.bitmapImageRepForCachingDisplay(in:view.bounds) else { return }
         view.cacheDisplay(in:view.bounds,to:bitmap)
+        // Native popovers draw their glass outside the captured content view.
+        if let backing, let context = NSGraphicsContext(bitmapImageRep:bitmap)?.cgContext {
+            context.setBlendMode(.destinationOver)
+            context.setFillColor(backing.cgColor)
+            context.fill(CGRect(x:0,y:0,width:bitmap.pixelsWide,height:bitmap.pixelsHigh))
+        }
         let directory = URL(fileURLWithPath:output,isDirectory:true)
         try? FileManager.default.createDirectory(at:directory,withIntermediateDirectories:true)
         try? bitmap.representation(using:.png,properties:[:])?.write(to:directory.appendingPathComponent(name + ".png"))
+    }
+
+    @MainActor static func checkCalendarColors() {
+        let suite = "org.calendar.colors." + UUID().uuidString
+        let defaults = UserDefaults(suiteName:suite)!
+        defer { defaults.removePersistentDomain(forName:suite) }
+        let state = AppState(defaults:defaults)
+        let e = state.engine
+        state.updateCurrentDay(e.date(2027,1,8))
+        state.jump(to:e.date(2027,1,30))
+        let panel = CalendarPanel(contentRect:NSRect(x:40,y:40,width:390,height:470),
+                                  styleMask:[.borderless,.nonactivatingPanel],backing:.buffered,defer:false)
+        panel.isReleasedWhenClosed = false
+        panel.hidesOnDeactivate = false
+        panel.animationBehavior = .none
+        defer { panel.orderOut(nil); panel.contentView = nil }
+        func display(_ dark: Bool) {
+            let host = NSHostingView(rootView:VStack(spacing:12) {
+                CalendarMonthGrid(month:state.month,hoverEnabled:false)
+                CalendarDateDetails()
+            }.padding(16).frame(maxWidth:.infinity,maxHeight:.infinity).background(.background)
+                .environmentObject(state).environment(\.colorScheme,dark ? .dark : .light)
+                .environment(\.accessibilityEnabled,true).transaction { $0.disablesAnimations = true })
+            host.sizingOptions = []
+            panel.contentView = host
+            panel.makeKeyAndOrderFront(nil)
+        }
+        // Render the actual control's bounds. Text antialiasing means only some
+        // pixels are close to the nominal sRGB foreground, especially at 9 pt.
+        func inkDistance(_ control: AnyObject,_ ink: CalendarCore.RGBColor) -> Double {
+            let host = panel.contentView!
+            host.layoutSubtreeIfNeeded()
+            let rect = host.convert(panel.convertFromScreen(control.accessibilityFrame!()),from:nil).intersection(host.bounds)
+            guard rect.width > 1,rect.height > 1,let bitmap = host.bitmapImageRepForCachingDisplay(in:rect) else { return 1 }
+            host.cacheDisplay(in:rect,to:bitmap)
+            // colorAt can tag the raw P3 components as calibrated RGB. Match
+            // the target to the bitmap's actual profile before comparing them.
+            let color = NSColor(srgbRed:ink.red,green:ink.green,blue:ink.blue,alpha:1)
+            guard let target = color.usingColorSpace(bitmap.colorSpace) else { return 1 }
+            var nearest = 1.0
+            for y in 0..<bitmap.pixelsHigh {
+                for x in 0..<bitmap.pixelsWide {
+                    guard let p = bitmap.colorAt(x:x,y:y), p.alphaComponent > 0.9 else { continue }
+                    nearest = min(nearest,max(abs(p.redComponent-target.redComponent),abs(p.greenComponent-target.greenComponent),abs(p.blueComponent-target.blueComponent)))
+                    if nearest < 0.02 { return nearest }
+                }
+            }
+            return nearest
+        }
+        func expect(_ label: String,_ ink: CalendarCore.RGBColor,line: UInt = #line) {
+            let gap = inkDistance(button(label),ink)
+            precondition(gap < 0.13,"Expected palette ink in \(label), gap \(gap) for \(ink)",line:line)
+        }
+        for dark in [true,false] {
+            state.preferences.theme = "system"
+            state.preferences.accent = "blue"
+            display(dark)
+            _ = button("五九第4天")
+            capture(dark ? "calendar-ink-dark" : "calendar-ink-light",in:panel)
+            for name in ThemeColors.names {
+                state.preferences.accent = name
+                RunLoop.main.run(until:Date().addingTimeInterval(0.04))
+                let ink = ThemeColors.ink(name,dark:dark)
+                expect("2027年1月27日",ink)
+                expect("五九第4天",ink)
+                expect("2027年1月30日",ThemeColors.selection(name))
+            }
+            state.preferences.theme = dark ? "dark" : "light"
+            state.preferences.seasonal = true
+            state.jump(to:e.date(2026,12,31))
+            display(dark)
+            _ = button("二九第1天")
+            let winter = ThemeColors.ink("blue",dark:dark)
+            expect("2026年12月22日",winter)
+            expect("2027年1月1日",winter)
+            expect("2027年1月1日",ThemeColors.ink("rose",dark:dark))
+            capture(dark ? "adjacent-ink-dark" : "adjacent-ink-light",in:panel)
+            state.preferences.seasonal = false
+            state.jump(to:e.date(2027,1,30))
+        }
+        print("PASS: twelve accents in both window appearances reach the month and date details, preserving the selected background")
+        print("PASS: winter-solstice labels, the adjacent New Year and rest markers retain the seasonal palette")
+
+        state.preferences.clock = false
+        state.preferences.accent = "blue"
+        for dark in [false,true] {
+            state.preferences.theme = dark ? "dark" : "light"
+            state.annual = true
+            let host = NSHostingView(rootView:CalendarView(embedded:true,heightOverride:650).background(.background)
+                .environmentObject(state).environment(\.colorScheme,dark ? .dark : .light)
+                .environment(\.accessibilityEnabled,true))
+            host.sizingOptions = []
+            panel.contentView = host
+            panel.setContentSize(NSSize(width:state.calendarWidth,height:650))
+            panel.makeKeyAndOrderFront(nil)
+            // LazyVGrid in a scroll view exposes its visible buttons on hit testing.
+            let point = panel.convertPoint(toScreen:NSPoint(x:state.calendarWidth/6,y:650-112))
+            var january: NSObject?
+            precondition(waitForInterface {
+                january = host.accessibilityHitTest(point) as? NSObject
+                return january.flatMap { attribute("accessibilityRole",of:$0) as? String } == "AXButton"
+            },"The first month must be clickable")
+            capture(dark ? "year-ink-dark" : "year-ink-light",in:panel)
+            let title = attribute("accessibilityLabel",of:january!) as? String ?? ""
+            precondition(title == "2027年1月","Unexpected first month: \(title)")
+            precondition(inkDistance(january!,ThemeColors.ink("rose",dark:dark)) < 0.13)
+            precondition(press(january!))
+            precondition(waitForInterface { !state.annual && e.key(state.month) == "2027-01-01" })
+            precondition(attribute("accessibilityValue",of:button("跳到指定日期")) as? String == "2027年1月")
+        }
+        print("PASS: annual rest days use the month palette and the January tile still reopens the correct month")
+    }
+
+    @MainActor static func checkMoonOverview() {
+        let suite = "org.calendar.moon." + UUID().uuidString
+        let defaults = UserDefaults(suiteName:suite)!
+        defer { defaults.removePersistentDomain(forName:suite) }
+        let state = AppState(defaults:defaults)
+        let e = state.engine
+        let panel = CalendarPanel(contentRect:NSRect(x:40,y:40,width:390,height:280),
+                                  styleMask:[.borderless,.nonactivatingPanel],backing:.buffered,defer:false)
+        panel.isReleasedWhenClosed = false
+        panel.hidesOnDeactivate = false
+        panel.animationBehavior = .none
+        defer { panel.orderOut(nil); panel.contentView = nil }
+        state.preferences.showMoon = true
+        state.availableHeight = 350
+        func display(_ date: Date,dark: Bool = false) {
+            state.jump(to:date)
+            state.preferences.theme = dark ? "dark" : "light"
+            let host = NSHostingView(rootView:CalendarDateDetails().padding(16).environmentObject(state)
+                .environment(\.colorScheme,dark ? .dark : .light)
+                .environment(\.accessibilityEnabled,true).transaction { $0.disablesAnimations = true })
+            host.sizingOptions = []
+            panel.contentView = host
+            panel.makeKeyAndOrderFront(nil)
+        }
+        func open(_ name: String,_ image: String,dark: Bool = false) {
+            precondition(press(button("月相，" + name)))
+            var popup: NSWindow?
+            precondition(waitForInterface {
+                popup = NSApp.windows.first { $0.isVisible && $0 !== panel && (300..<350).contains($0.frame.width) }
+                return popup != nil && displays("从所选日起") && displays("正午月龄")
+            },"Expected a native four-event popover")
+            precondition(popup!.frame.height <= state.availableHeight,"Moon popover exceeds a short viewport")
+            let rows = elements().filter { $0.label.hasPrefix("查看") && $0.label.contains("，约 ") }
+            precondition(rows.count == 4)
+            for row in rows {
+                let frame = (row.element as AnyObject).accessibilityFrame!()
+                precondition(frame.width >= 255 && frame.height >= 26)
+            }
+            capture(image,in:popup!,backing:NSColor(white:dark ? 0.13 : 0.97,alpha:1))
+        }
+        func expectDismissed() {
+            precondition(waitForInterface { !displays("月相小窗") && state.calendarDetail == nil })
+        }
+        display(e.date(2026,12,31,hour:23,minute:59))
+        open("下弦月","moon-december")
+        let selected = button("查看下弦月，2026-12-31 周四，约 02:59")
+        precondition(attribute("accessibilityValue",of:selected) as? String == "所选日")
+        let full = button("查看满月，2027-01-22 周五，约 20:17")
+        precondition(attribute("accessibilityValue",of:full) as? String == "距所选日 22 天")
+        precondition(press(full))
+        expectDismissed()
+        precondition(e.key(state.selected) == "2027-01-22" && e.key(state.month).hasPrefix("2027-01-"))
+        print("PASS: on December 31 the short moon popover fits four labelled events, including the selected day and January's full moon")
+
+        display(e.date(2027,1,22,hour:0),dark:true)
+        open("满月","moon-january-dark",dark:true)
+        precondition(press(button("查看新月，2027-02-06 周六，约 23:56")))
+        expectDismissed()
+        precondition(e.key(state.selected) == "2027-02-06")
+        _ = button("月相，新月")
+        print("PASS: a dark full-moon view opens the next new moon and updates the day label across months")
+
+        display(e.date(2100,12,31))
+        open("新月","moon-upper")
+        let unavailable = button("查看上弦月，2101-01-07")
+        precondition((unavailable as AnyObject).isAccessibilityEnabled?() == false)
+        state.calendarSession = UUID()
+        expectDismissed()
+        precondition(e.key(state.selected) == "2100-12-31")
+        display(e.date(1901,1,1))
+        open(MoonDay(date:state.selected,engine:e).name,"moon-lower")
+        state.preferences.showMoon = false
+        expectDismissed()
+        precondition(lookup("月相，") == nil)
+        state.preferences.showMoon = true
+        _ = button("月相，")
+        precondition(!displays("月相小窗"))
+        print("PASS: disabled dates beyond 2100, ending the calendar session, and turning the moon setting off and on preserve the selection")
+
+        for dark in [false,true] {
+            let host = NSHostingView(rootView:HStack(spacing:0) {
+                ForEach(0..<4,id:\.self) { i in
+                    MoonDisc(fraction:Double(i) / 4).frame(width:64,height:64)
+                }
+            }.background(dark ? Color.black : Color.white).environment(\.colorScheme,dark ? .dark : .light))
+            host.sizingOptions = []
+            panel.contentView = host
+            panel.setContentSize(NSSize(width:256,height:64))
+            panel.makeKeyAndOrderFront(nil)
+            func brightness() -> [CGFloat] {
+                guard let bitmap = host.bitmapImageRepForCachingDisplay(in:host.bounds) else { return [] }
+                host.cacheDisplay(in:host.bounds,to:bitmap)
+                return (0..<8).compactMap { i in
+                    bitmap.colorAt(x:(2*i+1)*bitmap.pixelsWide/16,y:bitmap.pixelsHigh/2)?.usingColorSpace(.sRGB)?.brightnessComponent
+                }
+            }
+            precondition(waitForInterface {
+                let samples = brightness()
+                return samples.count == 8 && samples.map { $0 > 0.65 } == [false,false,false,true,true,true,true,false]
+            },"Expected new, right-lit, full and left-lit discs, got \(brightness())")
+            capture(dark ? "moon-discs-dark" : "moon-discs-light",in:panel)
+        }
+        print("PASS: actual disc pixels in light and dark show new, right-lit first quarter, full, and left-lit last quarter")
     }
 
     @MainActor static func checkCalendarAccessibility() {
@@ -227,39 +514,93 @@ struct NoteRowProbe: View {
         print("PASS: accessibility actions activate date jump, a day, the clock popover and settings navigation")
         print("PASS: note button reports its active date and moon popover dismisses with the session or its setting")
     }
-    @MainActor static func checkDisplayRegressions() {
-        let panel = NSPanel(contentRect:CGRect(x:40,y:40,width:100,height:80),styleMask:[.borderless],backing:.buffered,defer:false)
-        let clip = NSClipView(frame:CGRect(x:0,y:0,width:100,height:80))
-        let hover = HoverTrackingView(frame:CGRect(x:0,y:0,width:100,height:220))
-        clip.documentView = hover
-        panel.contentView = clip
-        panel.orderFrontRegardless()
+    @MainActor static func checkSeasonMenu() {
+        let suite = "org.calendar.season-menu." + UUID().uuidString
+        let defaults = UserDefaults(suiteName:suite)!, board = NSPasteboard.withUniqueName()
+        defer { defaults.removePersistentDomain(forName:suite); board.releaseGlobally() }
+        let state = AppState(defaults:defaults,pasteboard:board)
+        let original = "🌙 {HH}时{mm}分 [· {term}]"
+        let preset = DateFormats.seasonMenuTemplate
+        let clock = state.preferences.clockTemplate, copy = state.preferences.copyTemplate
+        precondition(state.preferences.menuTemplate == DateFormats.defaultMenuTemplate)
+        state.preferences.menuTemplate = original
+        state.preferences.showWinterNine = false
+        state.preferences.showSanFu = false
+        let panel = CalendarPanel(contentRect:NSRect(x:40,y:40,width:350,height:540),
+                                  styleMask:[.borderless,.nonactivatingPanel],backing:.buffered,defer:false)
+        panel.isReleasedWhenClosed = false
+        panel.hidesOnDeactivate = false
+        panel.animationBehavior = .none
         defer { panel.orderOut(nil); panel.contentView = nil }
-        clip.scroll(to:.zero)
-        let tall = CGRect(x:0,y:0,width:100,height:100)
-        let short = CGRect(x:0,y:112,width:100,height:24)
-        hover.configure(frames:[tall,short],color:.systemBlue,mode:"off")
-        let position = hover.convert(CGPoint(x:50,y:70),to:nil)
-        let event = NSEvent.mouseEvent(with:.mouseMoved,location:position,modifierFlags:[],timestamp:1,
-                                      windowNumber:panel.windowNumber,context:nil,eventNumber:1,clickCount:0,pressure:0)!
-        hover.mouseMoved(with:event)
-        precondition(hover.subviews.first?.alphaValue == 1 && hover.subviews.first?.frame.height == 98)
-        hover.configure(frames:[tall,short],color:.systemBlue,mode:"off",rowStyle:true)
-        precondition(hover.subviews.first?.frame == tall)
-        clip.scroll(to:CGPoint(x:0,y:100))
-        hover.updateTrackingAreas()
-        precondition(hover.subviews.first?.alphaValue == 0,"Scrolling past the hovered cell must clear its lens")
-
-        let tag = NoteTag(name:"计划 *重点*\n## 阶段")
-        let note = NoteEntry(date:"2026-10-24",text:"保留 **正文**",tagIDs:[tag.id])
-        let document = NoteDocument(tags:[tag],entries:[note])
-        let markdown = NoteExport.markdown(document,title:"小记 [备份]")
-        precondition(markdown.hasPrefix("# 小记 \\[备份\\]"))
-        precondition(markdown.contains("## 计划 \\*重点\\* \\#\\# 阶段\n"))
-        precondition(markdown.contains("保留 **正文**"))
-        print("PASS: clipped hover clears after scrolling, and Markdown headings preserve literal tag names")
-
+        panel.contentView = NSHostingView(rootView:FormatEditor().padding().frame(width:350)
+            .background(.background).environmentObject(state).environment(\.accessibilityEnabled,true)
+            .transaction { $0.disablesAnimations = true })
+        panel.makeKeyAndOrderFront(nil)
+        precondition(press(button("数九与三伏")))
+        _ = button("撤销选择")
+        precondition(state.preferences.menuTemplate == preset)
+        precondition(state.preferences.clockTemplate == clock && state.preferences.copyTemplate == copy)
+        precondition(state.preferences.showWinterNine == false && state.preferences.showSanFu == false)
+        capture("season-menu-selected",in:panel)
+        let restored = AppState(defaults:defaults,pasteboard:board)
+        precondition(restored.preferences.menuTemplate == preset)
+        restored.copy(preset,date:state.engine.date(2027,1,12,hour:9,minute:5))
+        precondition(board.string(forType:.string) == "1月12日 周二 09:05 · 三九第4天")
+        precondition(press(button("数九与三伏")) && press(button("撤销选择")))
+        precondition(waitForInterface { state.preferences.menuTemplate == original && lookup("撤销选择") == nil })
+        print("PASS: seasonal menu style persists, copies actual day progress and restores the custom template including optional text")
+        precondition(press(button("更多样式")))
+        precondition(press(button("数九与三伏")))
+        precondition(press(button("编辑位置，底部时钟")))
+        precondition(waitForInterface {
+            state.formatTarget == "clock" && lookup("数九与三伏") == nil && lookup("撤销选择") == nil
+        })
+        precondition(press(button("编辑位置，菜单栏")))
+        precondition(press(button("默认菜单栏")))
+        _ = button("撤销选择")
+        precondition(state.preferences.menuTemplate == DateFormats.defaultMenuTemplate)
+        state.preferences.menuTemplate = "{lunar}"
+        precondition(waitForInterface { lookup("撤销选择") == nil })
+        precondition(press(button("数九与三伏")))
+        precondition(state.preferences.clockTemplate == clock && state.preferences.copyTemplate == copy)
+        print("PASS: default style, expanded choices, target switching and manual edits preserve unrelated formats")
+        for dark in [false,true] {
+            let width: CGFloat = dark ? 390 : 620
+            state.preferences.theme = dark ? "dark" : "light"
+            let host = NSHostingView(rootView:SettingsView(initialTab:"formats",width:width,height:710)
+                .environmentObject(state).environment(\.accessibilityEnabled,true))
+            panel.contentView = host
+            panel.setContentSize(NSSize(width:width,height:710))
+            panel.makeKeyAndOrderFront(nil)
+            RunLoop.main.run(until:Date().addingTimeInterval(0.15))
+            capture(dark ? "season-menu-dark" : "season-menu-light",in:panel)
+        }
         let delegate = AppDelegate()
+        let saved = delegate.state.preferences
+        let item = NSStatusBar.system.statusItem(withLength:NSStatusItem.variableLength)
+        defer { NSStatusBar.system.removeStatusItem(item); delegate.state.preferences = saved }
+        delegate.statusItem = item
+        delegate.state.preferences.menuTemplate = preset
+        let e = delegate.state.engine
+        for bold in [false,true] {
+            delegate.state.preferences.boldText = bold
+            for (date,title) in [
+                (e.date(2026,12,21,hour:23,minute:59),"12月21日 周一 23:59"),
+                (e.date(2026,12,22,hour:0),"12月22日 周二 00:00 · 一九第1天"),
+                (e.date(2027,1,12,hour:9,minute:5),"1月12日 周二 09:05 · 三九第4天"),
+                (e.date(2027,3,13,hour:0),"3月13日 周六 00:00"),
+                (e.date(2026,8,13,hour:23,minute:59),"8月13日 周四 23:59 · 中伏第20天"),
+                (e.date(2026,8,14,hour:0),"8月14日 周五 00:00 · 末伏第1天")
+            ] {
+                delegate.updateStatus(at:date)
+                precondition(item.button?.title == title && item.button?.toolTip?.hasPrefix(title) == true)
+                precondition(item.length == NSStatusItem.variableLength,"The season preset should fit without truncation")
+            }
+        }
+        print("PASS: actual status button and tooltip update at midnight and fit even with bold twenty-day middle Fu")
+    }
+
+    @MainActor static func checkStatusFormats(_ delegate: AppDelegate) {
         let item = NSStatusBar.system.statusItem(withLength:NSStatusItem.variableLength)
         defer { NSStatusBar.system.removeStatusItem(item) }
         delegate.statusItem = item
@@ -294,6 +635,84 @@ struct NoteRowProbe: View {
         precondition(engine.key(selected) == "2026-10-01")
         precondition(delegate.state.holidays.status(selected,engine:engine)?.status == .rest)
         print("PASS: menu bar width is bounded and only templates with seconds refresh every second")
+    }
+    @MainActor static func checkClockCopy() {
+        let suite = "org.calendar.clock." + UUID().uuidString
+        let defaults = UserDefaults(suiteName:suite)!
+        let clipboard = NSPasteboard.withUniqueName()
+        defer { defaults.removePersistentDomain(forName:suite); clipboard.releaseGlobally() }
+        let state = AppState(defaults:defaults,pasteboard:clipboard)
+        let e = state.engine
+        state.preferences.clockTemplate = "{HH}:{mm}:{ss}"
+        state.preferences.copyTemplate = "{yyyy}/{MM}/{dd} {HH}:{mm}:{ss}"
+        state.select(e.date(2026,12,31))
+        let panel = CalendarPanel(contentRect:CGRect(x:40,y:40,width:420,height:730),
+                                  styleMask:[.borderless,.nonactivatingPanel],backing:.buffered,defer:false)
+        panel.contentView = NSHostingView(rootView:WorkspaceView().environmentObject(state).environment(\.accessibilityEnabled,true))
+        panel.makeKeyAndOrderFront(nil)
+        defer { panel.orderOut(nil); panel.contentView = nil }
+        precondition(attribute("accessibilityValue",of:button("跳到指定日期")) as? String == "2026年12月")
+        // The in-process AX tree stops at the calendar scroll view. Host its detail and clock directly.
+        panel.contentView = NSHostingView(rootView:VStack(spacing:12) {
+            CalendarDateDetails()
+            ClockView()
+        }.padding(16).background(.background).environmentObject(state).environment(\.accessibilityEnabled,true))
+        panel.setContentSize(NSSize(width:420,height:280))
+        precondition(waitForInterface { displays("星期四") && displays("12月31日") },"December 31 must display Thursday")
+        func currentClock() -> String? {
+            guard let clock = lookup("复制当前时间") else { return nil }
+            return attribute("accessibilityValue",of:clock) as? String
+        }
+        precondition(waitForInterface { currentClock() == e.format(Date(),"HH:mm:ss") })
+        let previous = currentClock()
+        precondition(waitForInterface(timeout:3) {
+            currentClock() != previous && currentClock() == e.format(Date(),"HH:mm:ss")
+        },"The displayed time must keep advancing while its formatter is reused")
+        precondition(press(button("复制当前时间")))
+        let copy = button("复制默认格式")
+        let before = Date()
+        precondition(press(copy))
+        let expected = [before,Date()].map { e.format($0,"yyyy/MM/dd HH:mm:ss") }
+        precondition(expected.contains(clipboard.string(forType:.string) ?? ""))
+        precondition(e.key(state.selected) == "2026-12-31")
+        print("PASS: selected month and weekday stay put as the live clock advances and copies a fresh current timestamp")
+    }
+
+    @MainActor static func checkDisplayRegressions() {
+        let panel = NSPanel(contentRect:CGRect(x:40,y:40,width:100,height:80),styleMask:[.borderless],backing:.buffered,defer:false)
+        let clip = NSClipView(frame:CGRect(x:0,y:0,width:100,height:80))
+        let hover = HoverTrackingView(frame:CGRect(x:0,y:0,width:100,height:220))
+        clip.documentView = hover
+        panel.contentView = clip
+        panel.orderFrontRegardless()
+        defer { panel.orderOut(nil); panel.contentView = nil }
+        clip.scroll(to:.zero)
+        let tall = CGRect(x:0,y:0,width:100,height:100)
+        let short = CGRect(x:0,y:112,width:100,height:24)
+        hover.configure(frames:[tall,short],color:.systemBlue,mode:"off")
+        let position = hover.convert(CGPoint(x:50,y:70),to:nil)
+        let event = NSEvent.mouseEvent(with:.mouseMoved,location:position,modifierFlags:[],timestamp:1,
+                                      windowNumber:panel.windowNumber,context:nil,eventNumber:1,clickCount:0,pressure:0)!
+        hover.mouseMoved(with:event)
+        precondition(hover.subviews.first?.alphaValue == 1 && hover.subviews.first?.frame.height == 98)
+        hover.configure(frames:[tall,short],color:.systemBlue,mode:"off",rowStyle:true)
+        precondition(hover.subviews.first?.frame == tall)
+        clip.scroll(to:CGPoint(x:0,y:100))
+        hover.updateTrackingAreas()
+        precondition(hover.subviews.first?.alphaValue == 0,"Scrolling past the hovered cell must clear its lens")
+
+        let tag = NoteTag(name:"计划 *重点*\n## 阶段")
+        let note = NoteEntry(date:"2026-10-24",text:"保留 **正文**",tagIDs:[tag.id])
+        let document = NoteDocument(tags:[tag],entries:[note])
+        let markdown = NoteExport.markdown(document,title:"小记 [备份]")
+        precondition(markdown.hasPrefix("# 小记 \\[备份\\]"))
+        precondition(markdown.contains("## 计划 \\*重点\\* \\#\\# 阶段\n"))
+        precondition(markdown.contains("保留 **正文**"))
+        print("PASS: clipped hover clears after scrolling, and Markdown headings preserve literal tag names")
+
+        let delegate = AppDelegate()
+        checkStatusFormats(delegate)
+        checkClockCopy()
 
         let notesPanel = CalendarPanel(contentRect:CGRect(x:40,y:40,width:370,height:260),styleMask:[.borderless],backing:.buffered,defer:false)
         let mode = NoteProbeMode()
@@ -464,14 +883,72 @@ struct NoteRowProbe: View {
             !delegate.panel.isVisible && note.isKeyWindow && note.contentView === host && note.frame == frame &&
                 state.activeNoteDraft === draft && state.displayedNoteDay == nil && rows().count == 2
         }
+        func returnDiagnostics() -> String {
+            "calendar=\(delegate.panel.isVisible), note=\(note.isVisible), key=\(note.isKeyWindow), " +
+            "active=\(NSApp.isActive), window=\(String(describing:NSApp.keyWindow?.title)), " +
+            "host=\(note.contentView === host), frame=\(note.frame == frame), draft=\(state.activeNoteDraft === draft), " +
+            "allDates=\(state.displayedNoteDay == nil), rows=\(rows().count)"
+        }
+        let originalMonth = state.month
+        for detail in [AppState.CalendarDetail.terms,.seasons] {
+            state.calendarDetail = detail
+            precondition(waitForInterface { state.calendarDetail == detail && delegate.panel.isVisible })
+            let right = NSEvent.keyEvent(with:.keyDown,location:.zero,modifierFlags:[],timestamp:ProcessInfo.processInfo.systemUptime,
+                windowNumber:delegate.panel.windowNumber,context:nil,characters:"\u{f703}",charactersIgnoringModifiers:"\u{f703}",
+                isARepeat:false,keyCode:124)!
+            NSApp.sendEvent(right)
+            precondition(state.month == originalMonth && state.calendarDetail == detail)
+            pressCalendarEscape()
+            precondition(waitForInterface {
+                delegate.panel.isVisible && state.calendarDetail == nil && note.isVisible && state.month == originalMonth
+            },"Escape must dismiss the overview before the calendar or its source note")
+        }
+        print("PASS: calendar keyboard routing protects the month behind term and seasonal overviews and dismisses only the popover")
+        state.showComparison()
+        let endpoint = state.comparisonDate
+        var picker: NSDatePicker?
+        precondition(waitForInterface {
+            picker = descendants(delegate.panel.contentView!,of:NSDatePicker.self).first
+            return picker != nil && !delegate.layoutPending
+        },"The comparison must still provide the native end date picker")
+        delegate.panel.makeFirstResponder(picker)
+        state.calendarDetail = .comparisonEnd
+        var search: NSWindow?
+        precondition(waitForInterface {
+            search = NSApp.windows.first { window in
+                guard window.isVisible, window !== delegate.panel, window !== note,
+                      let field = window.firstResponder as? NSTextView else { return false }
+                return field.isFieldEditor && field.string == state.engine.key(endpoint)
+            }
+            return state.calendarDetail == .comparisonEnd && search != nil
+        },"Endpoint search needs a focused text field, detail=\(String(describing:state.calendarDetail)), app=\(NSApp.isActive), windows=\(NSApp.windows.filter(\.isVisible).map { ($0.frame, $0.isKeyWindow, ($0.firstResponder as? NSTextView)?.string ?? "-") })")
+        for (code,key) in [(UInt16(126),"\u{f700}"),(UInt16(124),"\u{f703}")] {
+            NSApp.sendEvent(NSEvent.keyEvent(with:.keyDown,location:.zero,modifierFlags:[],timestamp:ProcessInfo.processInfo.systemUptime,
+                windowNumber:delegate.panel.windowNumber,context:nil,characters:key,charactersIgnoringModifiers:key,
+                isARepeat:false,keyCode:code)!)
+        }
+        pressCalendarEscape()
+        precondition(waitForInterface {
+            delegate.panel.isVisible && state.calendarDetail == nil && state.month == originalMonth &&
+                state.comparisonDate == endpoint && search?.isVisible != true
+        },"Keys delivered to the parent window should not edit the endpoint or month beneath the search")
+        state.comparison = false
+        print("PASS: arrows cannot change the native picker or month behind an endpoint search and Escape keeps the comparison")
         delegate.showSettings()
         pressCalendarEscape()
         precondition(waitForInterface { delegate.panel.isVisible && !state.settingsPresented },"First Escape must dismiss settings")
         pressCalendarEscape()
-        precondition(waitForInterface { returnedToSearch() },"Second Escape must return to the same filtered note")
-        state.onShowCalendarFromNote?()
-        delegate.statusClicked()
-        precondition(waitForInterface { returnedToSearch() },"Toggling the status item must return to the note that opened the calendar")
+        precondition(waitForInterface { returnedToSearch() },"Second Escape must return to the same filtered note. \(returnDiagnostics())")
+        // Exercise the immediate toggle as well as the case after the panel has become key.
+        for attempt in 1...10 {
+            state.onShowCalendarFromNote?()
+            if attempt.isMultiple(of:2) {
+                precondition(waitForInterface { delegate.panel.isKeyWindow && !delegate.layoutPending },
+                             "Calendar did not get focus on turn \(attempt). \(returnDiagnostics())")
+            }
+            delegate.statusClicked()
+            precondition(waitForInterface { returnedToSearch() },"Toggling the status item must return to the note that opened the calendar on turn \(attempt). \(returnDiagnostics())")
+        }
         state.onShowCalendarFromNote?()
         state.select(second)
         precondition(waitForInterface { state.isShowingNote(on:second) },
@@ -599,14 +1076,23 @@ struct NoteRowProbe: View {
             return note.firstResponder as! GrowingNoteTextView
         }
         func appendMarked(_ text: GrowingNoteTextView,_ value: String) {
+            let before = text.string
+            text.setSelectedRange(NSRange(location:before.utf16.count,length:0))
             text.setMarkedText(value,selectedRange:NSRange(location:value.utf16.count,length:0),
-                               replacementRange:NSRange(location:text.string.utf16.count,length:0))
-            precondition(text.hasMarkedText())
+                               replacementRange:NSRange(location:NSNotFound,length:0))
+            precondition(text.hasMarkedText() && text.string == before + value,"The test composition must append at the end of the note")
         }
         precondition(command("n",45,in:note))
         let text = editor()
         text.insertText("窗口切换",replacementRange:NSRange(location:0,length:0))
         appendMarked(text,"，输入法已提交")
+        NSApp.sendEvent(NSEvent.keyEvent(with:.keyDown,location:.zero,modifierFlags:.command,
+            timestamp:ProcessInfo.processInfo.systemUptime,windowNumber:note.windowNumber,context:nil,
+            characters:"j",charactersIgnoringModifiers:"j",isARepeat:false,keyCode:38)!)
+        precondition(state.calendarDetail == nil && note.isKeyWindow && note.firstResponder === text &&
+                     text.string == "窗口切换，输入法已提交" && text.hasMarkedText(),
+                     "Command-J must not open a date picker or interrupt composition in the note editor")
+        print("PASS: date search does not interrupt marked Chinese text in the key note window")
         delegate.showSettings()
         precondition(waitForInterface { delegate.panel.isKeyWindow && AppState().noteDocument.entries(date:"2026-10-24").first?.text == "窗口切换，输入法已提交" },
                      "Switching from notes to settings must immediately save composed Chinese text")
@@ -651,14 +1137,16 @@ struct NoteRowProbe: View {
         let selection = (text.string as NSString).range(of:"窗口切换")
         text.setSelectedRange(selection)
         state.notePinned = true
-        precondition(note.isVisible && !delegate.panel.isVisible && note.firstResponder === text)
+        precondition(waitForInterface {
+            note.isKeyWindow && NSApp.keyWindow === note && !delegate.panel.isVisible && note.firstResponder === text
+        },"The pinned note must retain focus before reopening the calendar")
         delegate.statusClicked()
-        precondition(waitForInterface { delegate.panel.isKeyWindow })
+        precondition(waitForInterface { delegate.panel.isVisible && delegate.panel.isKeyWindow },
+                     "The calendar must reopen and accept focus after pinning the note; visible=\(delegate.panel.isVisible), noteKey=\(note.isKeyWindow), active=\(NSApp.isActive)")
         delegate.statusClicked()
         precondition(!delegate.panel.isVisible && note.isVisible)
-        note.makeKeyAndOrderFront(nil)
         precondition(waitForInterface {
-            note.isKeyWindow && note.firstResponder === text && text.selectedRange() == selection
+            note.isKeyWindow && NSApp.keyWindow === note && note.firstResponder === text && text.selectedRange() == selection
         },"Menu toggles must keep the fixed note's editor and selection")
         capture("note-editor-after-window-switch",in:note)
         print("PASS: Command-S commits marked text without ending editing, and menu toggles preserve a pinned note's selection")
@@ -678,7 +1166,8 @@ struct NoteRowProbe: View {
         state.notePinned = false
         delegate.showPopover()
         state.noteEditorDate = second
-        precondition(waitForInterface { note.isKeyWindow && state.onNoteAdd != nil })
+        precondition(waitForInterface { note.isKeyWindow && state.onNoteAdd != nil },
+                     "Reopening a closed note must restore editing. visible=\(note.isVisible), key=\(String(describing:NSApp.keyWindow?.title)), mounted=\(state.onNoteAdd != nil)")
         precondition(command("n",45,in:note))
         _ = editor()
         delegate.statusClicked()
@@ -757,12 +1246,63 @@ struct NoteRowProbe: View {
         precondition(saved.entries(date:state.engine.key(today)).contains { $0.text == "今日草稿" })
         precondition(!delegate.panel.isVisible && note.frame == pinnedFrame)
         let outside = NSPoint(x:bounds.minX,y:bounds.minY)
+        // A click in another window must leave the pinned note open without taking focus back.
+        delegate.showPopover()
+        precondition(waitForInterface { delegate.panel.isKeyWindow && !delegate.layoutPending })
+        let otherWindow = CalendarPanel(contentRect:NSRect(x:40,y:40,width:140,height:80),
+                                        styleMask:[.borderless,.nonactivatingPanel],backing:.buffered,defer:false)
+        otherWindow.makeKeyAndOrderFront(nil)
+        precondition(waitForInterface { otherWindow.isKeyWindow })
+        delegate.handleOutsideClick(at:outside)
+        precondition(waitForInterface {
+            !delegate.panel.isVisible && note.isVisible && note.frame == pinnedFrame && otherWindow.isKeyWindow
+        },"Outside dismissal must leave the active window in charge of input")
+        otherWindow.orderOut(nil)
+        print("PASS: dismissing the calendar from another window never takes focus back for a pinned note")
         delegate.handleOutsideClick(at:outside)
         precondition(note.isVisible)
         state.notePinned = false
         delegate.handleOutsideClick(at:outside)
         precondition(!note.isVisible)
         print("PASS: the today action reuses active composition, saves the previous day, and respects pinning and outside dismissal")
+
+        state.noteEditorDate = first
+        precondition(waitForInterface {
+            note.isVisible && state.isShowingNote(on:first) && state.activeNoteDraft?.editorWindow === note
+        })
+        let guardedDraft = state.activeNoteDraft!
+        let host = note.contentView!
+        let invalid = NoteEntry(date:state.engine.key(first),text:"保存失败后保留",dueMinutes:1440,now:first)
+        guardedDraft.change { $0.entries.append(invalid) }
+        let unsaved = guardedDraft.document
+        func checkPreserved(line: UInt = #line) {
+            precondition(note.isVisible && note.contentView === host && state.activeNoteDraft === guardedDraft &&
+                         state.noteEditorDate == first && state.isShowingNote(on:first) &&
+                         guardedDraft.document == unsaved && guardedDraft.undo.canUndo,
+                         "A failed save must preserve the window, day, draft and undo history",line:line)
+        }
+        state.noteEditorDate = second
+        checkPreserved()
+        state.onNoteClose?()
+        checkPreserved()
+        precondition(delegate.noteWindow?.windowShouldClose(note) == false)
+        checkPreserved()
+        delegate.handleOutsideClick(at:outside)
+        checkPreserved()
+        precondition(delegate.applicationShouldTerminate(NSApp) == .terminateCancel)
+        checkPreserved()
+        precondition(AppState().noteDocument == saved,"An invalid draft must not replace the last good document")
+
+        var corrected = invalid
+        corrected.dueMinutes = 540
+        guardedDraft.change { $0.entries[$0.entries.count - 1] = corrected }
+        precondition(guardedDraft.save() && AppState().noteDocument.entries.contains(corrected))
+        precondition(delegate.applicationShouldTerminate(NSApp) == .terminateNow)
+        state.noteEditorDate = second
+        precondition(waitForInterface { state.isShowingNote(on:second) && state.activeNoteDraft !== guardedDraft })
+        state.onNoteClose?()
+        precondition(!note.isVisible)
+        print("PASS: failed saves block date changes, close, outside dismissal and termination until the draft is corrected")
     }
     @MainActor static func checkRefraction() throws {
         let panel = CalendarPanel(contentRect:NSRect(x:40,y:40,width:360,height:80),styleMask:[.borderless,.nonactivatingPanel],backing:.buffered,defer:false)
@@ -963,22 +1503,20 @@ struct NoteRowProbe: View {
         editorWindow.isReleasedWhenClosed = false
         // Match NoteWindowController: switching focus must not hide and dismantle the editor.
         editorWindow.hidesOnDeactivate = false
-        editorWindow.contentView = NSHostingView(rootView:NoteEditor(date:state.engine.date(2026,10,24),initialEditingID:state.noteDocument.entries.first?.id).environmentObject(state))
+        let editorHost = NoteHostingView(rootView:NoteEditor(date:state.engine.date(2026,10,24),fitsWindow:true).environmentObject(state))
+        editorHost.sizingOptions = []
+        editorWindow.contentView = editorHost
         NSApp.activate(ignoringOtherApps:true)
         editorWindow.makeKeyAndOrderFront(nil)
-        editorWindow.contentView!.layoutSubtreeIfNeeded()
-        // Unlike app.run(), the standalone check main does not pump AppKit activation events.
-        let activationDeadline = Date().addingTimeInterval(0.3)
-        repeat {
-            if let event = app.nextEvent(matching:.any,until:activationDeadline,inMode:.default,dequeue:true) {
-                app.sendEvent(event)
-            }
-        } while Date() < activationDeadline
-        editorWindow.makeKeyAndOrderFront(nil)
-        RunLoop.main.run(until:Date().addingTimeInterval(0.1))
         func textViews(_ view: NSView) -> [NSTextView] {
             (view as? NSTextView).map { [$0] } ?? view.subviews.flatMap(textViews)
         }
+        func noteRow(in view: NSView) -> NoteRowSettings.Area? {
+            (view as? NoteRowSettings.Area) ?? view.subviews.lazy.compactMap { noteRow(in:$0) }.first
+        }
+        precondition(waitForInterface { editorWindow.isKeyWindow && noteRow(in:editorHost)?.configuration != nil },
+                     "The migrated note row must mount in the key window")
+        noteRow(in:editorHost)?.configuration?.edit()
         var mountedEditor: GrowingNoteTextView?
         precondition(waitForInterface {
             mountedEditor = textViews(editorWindow.contentView!).compactMap { $0 as? GrowingNoteTextView }
@@ -986,19 +1524,6 @@ struct NoteRowProbe: View {
             return mountedEditor != nil
         },"The migrated note must mount with its saved text")
         let text: NSTextView = mountedEditor!
-        if NSApp.keyWindow !== editorWindow {
-            editorWindow.makeKey()
-            RunLoop.main.run(until:Date().addingTimeInterval(0.1))
-        }
-        if NSApp.keyWindow !== editorWindow {
-            NSRunningApplication.current.activate(options:[.activateAllWindows,.activateIgnoringOtherApps])
-            let focusDeadline = Date().addingTimeInterval(1)
-            repeat {
-                editorWindow.makeKeyAndOrderFront(nil)
-                if let event = app.nextEvent(matching:.any,until:Date().addingTimeInterval(0.05),inMode:.default,dequeue:true) { app.sendEvent(event) }
-            } while NSApp.keyWindow !== editorWindow && Date() < focusDeadline
-        }
-        precondition(NSApp.keyWindow === editorWindow,"Editor focus: appActive=\(app.isActive), panelKey=\(editorWindow.isKeyWindow), firstResponder=\(String(describing:editorWindow.firstResponder))")
         precondition(editorWindow.makeFirstResponder(text))
         text.insertText("，追加",replacementRange:NSRange(location:text.string.utf16.count,length:0))
         RunLoop.main.run(until:Date().addingTimeInterval(0.05))
@@ -1064,24 +1589,30 @@ struct NoteRowProbe: View {
         precondition(text.string.hasSuffix("22. 不裁切的长正文，继续书写并完整显示。"))
         editorWindow.makeKeyAndOrderFront(nil)
         precondition(editorWindow.makeFirstResponder(text))
+        precondition(waitForInterface { editorWindow.isKeyWindow && NSApp.keyWindow === editorWindow && editorWindow.firstResponder === text },
+                     "The editor must have keyboard focus before starting composition")
         let composition = "\n输入法完成"
+        let expectedBody = text.string + composition
+        text.setSelectedRange(NSRange(location:text.string.utf16.count,length:0))
         text.setMarkedText(composition,selectedRange:NSRange(location:composition.utf16.count,length:0),
-                           replacementRange:NSRange(location:text.string.utf16.count,length:0))
-        precondition(text.hasMarkedText())
+                           replacementRange:NSRange(location:NSNotFound,length:0))
+        precondition(text.hasMarkedText() && text.string == expectedBody,"Composition must be appended before clicking away")
         let outside = NSPoint(x:24,y:editorWindow.contentView!.bounds.height - 48)
         let clickDown = NSEvent.mouseEvent(with:.leftMouseDown,location:outside,modifierFlags:[],timestamp:0,
                                           windowNumber:editorWindow.windowNumber,context:nil,eventNumber:1,clickCount:1,pressure:1)!
         let clickUp = NSEvent.mouseEvent(with:.leftMouseUp,location:outside,modifierFlags:[],timestamp:0.01,
                                         windowNumber:editorWindow.windowNumber,context:nil,eventNumber:2,clickCount:1,pressure:0)!
-        app.postEvent(clickDown,atStart:false); app.postEvent(clickUp,atStart:false)
-        let clickDeadline = Date().addingTimeInterval(0.1)
-        repeat {
-            if let event = app.nextEvent(matching:.any,until:clickDeadline,inMode:.default,dequeue:true) { app.sendEvent(event) }
-        } while Date() < clickDeadline
+        // Keep the matching release available if AppKit starts tracking on mouse-down.
+        app.postEvent(clickUp,atStart:true)
+        app.sendEvent(clickDown)
+        precondition(!text.hasMarkedText() && text.string == expectedBody &&
+                     state.activeNoteDraft?.document.entries.first?.text == expectedBody,
+                     "The outside mouse-down must commit the complete composition before focus changes")
         precondition(waitForInterface {
             !textViews(editorWindow.contentView!).contains(where:{ $0 === text })
         },"Clicking the header must finish editing; responder=\(String(describing:editorWindow.firstResponder)), hit=\(String(describing:editorWindow.contentView!.hitTest(editorWindow.contentView!.convert(outside,from:nil)))), marked=\(text.hasMarkedText())")
-        precondition(state.noteDocument.entries.first!.text.hasSuffix("输入法完成"),"Click-away must commit and save marked text")
+        precondition(state.noteDocument.entries.first?.text == expectedBody,
+                     "Click-away must preserve the full body; view=\(text.string == expectedBody), draft=\(state.activeNoteDraft?.document.entries.first?.text == expectedBody)")
         let countBeforeAdd = state.noteDocument.entries.count
         let addKey = NSEvent.keyEvent(with:.keyDown,location:.zero,modifierFlags:.command,timestamp:0,
                                      windowNumber:editorWindow.windowNumber,context:nil,characters:"n",
@@ -1092,7 +1623,7 @@ struct NoteRowProbe: View {
         },"Command-N must focus an empty editor; windowVisible=\(editorWindow.isVisible), addCallback=\(state.onNoteAdd != nil)")
         editorWindow.close(); editorWindow.contentView = nil
         RunLoop.main.run(until:Date().addingTimeInterval(0.05))
-        precondition(AppState().noteDocument.entries(date:"2026-10-24").first?.text.hasSuffix("输入法完成") == true)
+        precondition(AppState().noteDocument.entries(date:"2026-10-24").first?.text == expectedBody)
         precondition(AppState().noteDocument.entries.count == countBeforeAdd)
         RunLoop.main.run(until:Date().addingTimeInterval(0.05))
         print("PASS: native typing, IME commit, click-away editing, autosave and Command-S without dismissal")
@@ -1235,7 +1766,7 @@ struct NoteRowProbe: View {
             }
         }
         let savePanel = NSSavePanel()
-        NoteSaveDialog.prepare(savePanel,near:notesPanel)
+        AppFileDialog.prepare(savePanel,near:notesPanel)
         precondition(savePanel.level.rawValue > notesPanel.level.rawValue)
         let visibleScreen = notesPanel.screen!.visibleFrame
         precondition(abs(savePanel.frame.midX - visibleScreen.midX) < 2)

@@ -31,6 +31,7 @@ with tempfile.TemporaryDirectory(prefix='calendar-interface-') as directory:
                     *map(str, sorted((ROOT / 'Sources/PerpetualCalendar').glob('*.swift'))),
                     str(ROOT / 'Tests/InteractionChecks.swift'), str(ROOT / 'Tests/MonthPagingChecks.swift'),
                     str(ROOT / 'Tests/CalendarCopyChecks.swift'), str(ROOT / 'Tests/NoteCopyChecks.swift'),
+                    str(ROOT / 'Tests/CalendarExportChecks.swift'),
                     str(ROOT / 'Tests/NoteRescheduleChecks.swift'), str(ROOT / 'Tests/NoteHintChecks.swift'),
                     '-o', str(macos / 'Checks')], check=True, env=env)
     info = plistlib.loads((ROOT / 'Resources/Info.plist').read_bytes())
@@ -42,8 +43,21 @@ with tempfile.TemporaryDirectory(prefix='calendar-interface-') as directory:
     subprocess.run(['codesign', '--verify', '--deep', '--strict', str(app)], check=True)
     # Launch as a GUI app so macOS grants the same activation/focus behavior as a normal launch.
     # `open -W` doesn't propagate the application's exit status, so require an explicit success file.
-    # Window handoff needs fresh AppKit key-window state after the main fixture removes its delegate.
-    runs = [sys.argv[1:]] if sys.argv[1:] else [[], ['--verify-note-handoff']]
+    # Command hints and window handoff each need fresh AppKit key-window state.
+    if sys.argv[1:]:
+        available = subprocess.check_output([str(macos / 'Checks'), '--list'], text=True, env=env).splitlines()
+        if sys.argv[1:] == ['--list']:
+            print(*available, sep='\n')
+            sys.exit(0)
+        requested = list(dict.fromkeys(sys.argv[1:]))
+        unknown = [name for name in requested if name not in available]
+        if unknown:
+            print('Unknown interface check ' + ', '.join(unknown) + '. Use --list for all options.', file=sys.stderr)
+            sys.exit(2)
+        runs = [[name] for name in requested]
+    else:
+        # Give the sequence of native popovers an isolated window hierarchy and time budget.
+        runs = [[], ['--verify-overviews'], ['--verify-convenience'], ['--verify-note-handoff']]
     failures = []
     for index, arguments in enumerate(runs):
         result = root / f'checks-{index}-passed'

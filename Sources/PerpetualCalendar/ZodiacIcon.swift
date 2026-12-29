@@ -57,21 +57,36 @@ struct ZodiacIcon: View {
 struct MoonDisc: View {
     let fraction: Double
     var body: some View {
-        Canvas { c,size in
-            let r = min(size.width,size.height)/2
+        Canvas { context,size in
             let center = CGPoint(x:size.width/2,y:size.height/2)
-            c.fill(Path(ellipseIn:CGRect(x:center.x-r,y:center.y-r,width:r*2,height:r*2)),with:.color(.primary.opacity(0.13)))
+            let r = max(0,min(center.x,center.y) - 0.5)
+            let circle = Path(ellipseIn:CGRect(x:center.x-r,y:center.y-r,width:2*r,height:2*r))
+            let top = CGPoint(x:center.x,y:center.y-r)
+            let bottom = CGPoint(x:center.x,y:center.y+r)
+            let shadow = Gradient(colors:[Color(red:0.25,green:0.29,blue:0.36),Color(red:0.10,green:0.13,blue:0.20)])
+            context.fill(circle,with:.linearGradient(shadow,startPoint:top,endPoint:bottom))
+
+            // The outer limb is a semicircle. The terminator is a half ellipse
+            // whose signed radius shrinks to zero at either quarter.
+            let outer = fraction < 0.5 ? r : -r
+            let inner = outer * cos(2 * .pi * fraction)
+            let k = 0.5522847498
             var lit = Path()
-            let waxing = fraction < 0.5
-            let phase = cos(2 * .pi * fraction)
-            for step in 0...100 {
-                let y = -r + Double(step) * 2*r/100
-                let edge = sqrt(max(0,r*r-y*y))
-                let outer = waxing ? edge : -edge
-                let inner = (waxing ? 1.0 : -1.0) * phase * edge
-                lit.addRect(CGRect(x:center.x+min(inner,outer),y:center.y+y,width:max(0.1,abs(outer-inner)),height:max(0.5,r/45)))
-            }
-            c.fill(lit,with:.color(.primary.opacity(0.75)))
+            lit.move(to:top)
+            lit.addCurve(to:CGPoint(x:center.x+outer,y:center.y),
+                         control1:CGPoint(x:center.x+k*outer,y:top.y),
+                         control2:CGPoint(x:center.x+outer,y:center.y-k*r))
+            lit.addCurve(to:bottom,control1:CGPoint(x:center.x+outer,y:center.y+k*r),
+                         control2:CGPoint(x:center.x+k*outer,y:bottom.y))
+            lit.addCurve(to:CGPoint(x:center.x+inner,y:center.y),
+                         control1:CGPoint(x:center.x+k*inner,y:bottom.y),
+                         control2:CGPoint(x:center.x+inner,y:center.y+k*r))
+            lit.addCurve(to:top,control1:CGPoint(x:center.x+inner,y:center.y-k*r),
+                         control2:CGPoint(x:center.x+k*inner,y:top.y))
+            lit.closeSubpath()
+            let light = Gradient(colors:[Color(red:1,green:0.99,blue:0.94),Color(red:0.92,green:0.86,blue:0.71)])
+            context.fill(lit,with:.linearGradient(light,startPoint:top,endPoint:bottom))
+            context.stroke(circle,with:.color(.primary.opacity(0.32)),lineWidth:0.7)
         }.accessibilityLabel("月相示意")
     }
 }

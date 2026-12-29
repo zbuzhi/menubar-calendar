@@ -35,8 +35,17 @@ final class GrowingNoteTextView: NSTextView {
     var windowReady: (() -> Void)?
     private(set) var continuing = false
     func resetContinuation() { continuing = false }
-    func commitText() { if hasMarkedText() { unmarkText() }; commit?(string) }
+    func commitText() {
+        // A focus change can refresh the binding before the committed value propagates.
+        textInputDepth += 1
+        defer { textInputDepth -= 1 }
+        if hasMarkedText() { unmarkText() }
+        commit?(string)
+    }
     override func resignFirstResponder() -> Bool {
+        // AppKit may notify the delegate and refresh the view between two commits.
+        textInputDepth += 1
+        defer { textInputDepth -= 1 }
         commitText()
         let accepted = super.resignFirstResponder()
         if accepted { didEnd?() }

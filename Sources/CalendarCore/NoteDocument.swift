@@ -130,7 +130,15 @@ public struct NoteDocument: Codable, Equatable {
     }
     /// A common day can be opened directly after a single-day move.
     public mutating func postponeWithDestination(_ ids: Set<UUID>,engine: CalendarEngine = CalendarEngine(),now: Date = Date()) -> (count: Int, commonDay: Date?)? {
+        postpone(ids,engine:engine,now:now) { engine.calendar.date(byAdding:.day,value:1,to:$0) }
+    }
+    public mutating func postponeToNextWorkday(_ ids: Set<UUID>,holidays: HolidayCalendar,engine: CalendarEngine = CalendarEngine(),now: Date = Date()) -> (count: Int, commonDay: Date?)? {
+        postpone(ids,engine:engine,now:now) { holidays.addingWorkDays(1,to:$0,engine:engine) }
+    }
+    private mutating func postpone(_ ids: Set<UUID>,engine: CalendarEngine,now: Date,
+                                   nextDate: (Date) -> Date?) -> (count: Int, commonDay: Date?)? {
         let indices = entries.indices.filter { ids.contains(entries[$0].id) }
+        guard indices.count == ids.count else { return nil }
         let formatter = engine.formatter("yyyy-MM-dd")
         var destinations: [String:String] = [:]
         var commonDay: Date?
@@ -138,11 +146,12 @@ public struct NoteDocument: Codable, Equatable {
             let key = entries[index].date
             if destinations[key] != nil { continue }
             guard key.utf8.count == 10, let date = formatter.date(from:key), formatter.string(from:date) == key,
-                  let next = engine.calendar.date(byAdding:.day,value:1,to:date) else { return nil }
+                  let next = nextDate(date) else { return nil }
             let destination = formatter.string(from:next)
             guard destination.utf8.count == 10, destination > key else { return nil }
+            if destinations.isEmpty { commonDay = next }
+            else if commonDay != next { commonDay = nil }
             destinations[key] = destination
-            commonDay = destinations.count == 1 ? next : nil
         }
         for index in indices {
             entries[index].date = destinations[entries[index].date]!

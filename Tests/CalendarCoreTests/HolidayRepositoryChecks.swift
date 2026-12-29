@@ -56,6 +56,7 @@ func checkHolidayRepository() async {
     async let missing = repository.load(year:2027,now:now)
     let (a,b,c) = await (first,second,missing)
     XCTAssertTrue(a.complete && b.complete && !c.complete)
+    XCTAssertTrue(c.summary.contains("使用内置安排") && !a.summary.contains("使用内置安排"))
     XCTAssertEqual(a.entries.count,7)
     XCTAssertEqual(a.version,"2026.1")
     XCTAssertEqual(a.nextCheck.timeIntervalSince(now),7 * 86400)

@@ -19,7 +19,7 @@ public struct NoteQuery: Equatable {
         self.range = range; self.tagID = tagID; self.text = text; self.completion = completion
     }
     public var terms: [String] { text.split(whereSeparator:\.isWhitespace).map(String.init) }
-    public var hasContentFilters: Bool { !terms.isEmpty || completion != .all }
+    public var hasContentFilters: Bool { completion != .all || text.contains { !$0.isWhitespace } }
     public func entries(in document: NoteDocument,preserving editingID: UUID? = nil,preservingIDs: Set<UUID> = []) -> [NoteEntry] {
         results(in:document,preserving:editingID,preservingIDs:preservingIDs).displayed
     }
@@ -27,8 +27,8 @@ public struct NoteQuery: Equatable {
         -> (displayed: [NoteEntry], matchingIDs: Set<UUID>) {
         let words = terms
         var matchingIDs: Set<UUID> = []
-        let displayed = document.entries(tagID:tagID).filter { entry in
-            guard range.contains(entry.date) else { return false }
+        let displayed = document.entries.filter { entry in
+            guard matchesScope(entry) else { return false }
             let matchesCompletion = completion.matches(entry)
             guard matchesCompletion || entry.id == editingID || preservingIDs.contains(entry.id) else { return false }
             let matchesText = containsTerms(words,in:entry)
@@ -39,18 +39,33 @@ public struct NoteQuery: Equatable {
         return (NoteDocument.orderedForDisplay(displayed),matchingIDs)
     }
 
+    public func matchingIDs(in document: NoteDocument,limitedTo candidates: Set<UUID>? = nil) -> Set<UUID> {
+        if candidates?.isEmpty == true { return [] }
+        let words = terms
+        var ids: Set<UUID> = []
+        for entry in document.entries {
+            guard candidates?.contains(entry.id) ?? true, matchesScope(entry), completion.matches(entry),
+                  containsTerms(words,in:entry) else { continue }
+            ids.insert(entry.id)
+        }
+        return ids
+    }
+
     /// The export sheet can expand its dates and tags. An explicit selection stays within the original query.
     public func exportSource(in document: NoteDocument,selectedIDs: Set<UUID>? = nil) -> NoteDocument {
         let words = terms
         var source = document.cleaned()
         source.entries.removeAll { entry in
             if let selectedIDs {
-                guard selectedIDs.contains(entry.id), range.contains(entry.date),
-                      tagID.map(entry.tagIDs.contains) ?? true else { return true }
+                guard selectedIDs.contains(entry.id), matchesScope(entry) else { return true }
             }
             return !completion.matches(entry) || !containsTerms(words,in:entry)
         }
         return source
+    }
+
+    private func matchesScope(_ entry: NoteEntry) -> Bool {
+        range.contains(entry.date) && (tagID.map(entry.tagIDs.contains) ?? true)
     }
 
     private func containsTerms(_ words: [String],in entry: NoteEntry) -> Bool {

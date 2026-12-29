@@ -36,6 +36,10 @@ else
 fi
 codesign --verify --deep --strict "$app"
 lipo -archs "$app/Contents/MacOS/PerpetualCalendar"
+if [[ "${1:-}" == "--app-only" ]]; then
+    print "已构建：$app"
+    exit 0
+fi
 archive="$PWD/dist/不知时日历-macOS.zip"
 staging=$(mktemp -d "$PWD/dist/.package.XXXXXXXX")
 trap 'rm -f -- "$staging/package.zip"; rmdir -- "$staging"' EXIT

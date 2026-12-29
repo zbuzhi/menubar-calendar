@@ -27,6 +27,10 @@ public enum NoteDateScope: String, CaseIterable {
 public struct NoteDateRange: Equatable {
     public let start: String?
     public let end: String?
+    public init(through date: Date,engine: CalendarEngine = CalendarEngine()) {
+        start = nil
+        end = engine.key(date)
+    }
     public init(scope: NoteDateScope,anchor: Date,from: Date,through: Date,engine: CalendarEngine = CalendarEngine()) {
         let calendar = engine.calendar
         switch scope {
@@ -65,9 +69,8 @@ public struct NoteDateRange: Equatable {
             let parts = key?.split(separator:"-").compactMap { Int($0) } ?? []
             return parts.count == 3 ? engine.calendar.startOfDay(for:engine.date(parts[0],parts[1],parts[2])) : nil
         }
-        guard let first = date(start), let last = date(end),
-              let next = engine.calendar.date(byAdding:.day,value:1,to:last) else { return nil }
-        return first...next.addingTimeInterval(-1)
+        guard let last = date(end), let day = engine.calendar.dateInterval(of:.day,for:last) else { return nil }
+        return (date(start) ?? Date.distantPast)...day.end.addingTimeInterval(-1)
     }
     public func insertionDate(anchor: Date,now: Date = Date(),engine: CalendarEngine = CalendarEngine()) -> Date {
         if contains(engine.key(now)) { return engine.calendar.startOfDay(for:now) }

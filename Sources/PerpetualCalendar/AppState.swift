@@ -10,7 +10,20 @@ import ServiceManagement
     @Published var clockStart = Date()
     @Published var annual = false
     @Published var calendarVisible = true
-    @Published var calendarSession = UUID()
+    @Published var calendarSession = UUID() {
+        didSet { if calendarDetail != nil { calendarDetail = nil } }
+    }
+    enum CalendarDetail { case moon, holidays, seasons, terms, jump, comparisonEnd }
+    @Published var calendarDetail: CalendarDetail?
+    func presenting(_ detail: CalendarDetail) -> Binding<Bool> {
+        Binding(get:{ self.calendarDetail == detail },set:{ visible in
+            if visible { self.calendarDetail = detail }
+            else { self.dismiss(detail) }
+        })
+    }
+    func dismiss(_ detail: CalendarDetail) {
+        if calendarDetail == detail { calendarDetail = nil }
+    }
     @Published private(set) var calendarNavigationRequest = UUID()
     @Published var settingsPresented = false
     @Published var settingsTab = "appearance"
@@ -19,7 +32,17 @@ import ServiceManagement
     @Published var settingsDock: SettingsDock = .left
     @Published var calendarViewportHeight: CGFloat?
     @Published var settingsViewportHeight: CGFloat?
-    @Published var noteEditorDate: Date? { didSet { onNotePresentationChange?() } }
+    @Published private var presentedNoteDate: Date?
+    var noteEditorDate: Date? {
+        get { presentedNoteDate }
+        set {
+            // The editor can navigate independently of its original opening date.
+            let reusingEditor = newValue.map { isShowingNote(on:$0) } ?? false
+            if presentedNoteDate != nil && !reusingEditor && activeNoteDraft?.save() == false { return }
+            presentedNoteDate = newValue
+            onNotePresentationChange?()
+        }
+    }
     @Published private(set) var displayedNoteDay: String?
     static let defaultNoteEditorSize = NSSize(width:470,height:570)
     @Published private(set) var noteEditorSize = AppState.defaultNoteEditorSize
@@ -42,14 +65,18 @@ import ServiceManagement
     @Published var toast: String?
     @Published var loginError: String?
     let engine = CalendarEngine()
+    static let builtInHolidays = "内置 " + HolidayCalendar.supportedYears.sorted().map(String.init).joined(separator:"、") + " 年调休"
     @Published var holidays = HolidayCalendar()
-    @Published var holidayStatus = "内置 2026 年调休 · 首次展开时检查更新"
+    @Published var holidayStatus = AppState.builtInHolidays + " · 首次展开时检查更新"
     @Published var holidayUpdating = false
     private var holidayUpdatesEnabled = false
     private var holidayUpdatingAll = false
     private var holidayRefreshID = UUID()
-    private let holidayRepository = HolidayRepository()
+    private let holidayRepository: HolidayRepository?
     let softwareUpdater = SoftwareUpdater()
+    var calendarExportDestination: @MainActor (NSSavePanel) -> URL? = { panel in
+        AppFileDialog.run(panel) == .OK ? panel.url : nil
+    }
     var onNotePinChange: (() -> Void)?
     var onNotePresentationChange: (() -> Void)?
     var onNoteResetSize: (() -> Void)?
@@ -65,9 +92,14 @@ import ServiceManagement
     private var clearToast: Task<Void,Never>?
     private let defaults: UserDefaults
     private let pasteboard: NSPasteboard
-    init(defaults: UserDefaults = .standard,pasteboard: NSPasteboard = .general) {
+    init(defaults: UserDefaults = .standard,pasteboard: NSPasteboard = .general,holidayRepository: HolidayRepository? = nil) {
         self.defaults = defaults
         self.pasteboard = pasteboard
+        #if CALENDAR_CHECKS
+        self.holidayRepository = holidayRepository
+        #else
+        self.holidayRepository = holidayRepository ?? HolidayRepository()
+        #endif
         var loaded = defaults.data(forKey:"preferences.v1").flatMap { try? JSONDecoder().decode(Preferences.self,from:$0) } ?? Preferences()
         loaded.iconSize = CalendarMetrics.iconSize(loaded.iconSize)
         preferences = loaded
@@ -113,6 +145,22 @@ import ServiceManagement
     }
     var usesBoldText: Bool { preferences.boldText ?? false }
     var notesFollowCalendarDate: Bool { preferences.notesFollowCalendarDate ?? false }
+    func seasonalDay(on date: Date) -> (name: String, day: Int, title: String, interval: String)? {
+        func interval(day: Int,length: Int) -> String {
+            func label(_ offset: Int) -> String {
+                let parts = engine.calendar.dateComponents([.month,.day],from:engine.addingDays(offset,to:date))
+                return "\(parts.month!)月\(parts.day!)日"
+            }
+            return "\(label(1 - day))至\(label(length - day))，共\(length)天"
+        }
+        if preferences.showSanFu != false, let fu = SanFu(date:date,engine:engine) {
+            return (fu.name,fu.day,fu.title,interval(day:fu.day,length:fu.duration))
+        }
+        if preferences.showWinterNine != false, let nine = WinterNine(date:date,engine:engine) {
+            return (nine.name,nine.day,nine.title,interval(day:nine.day,length:9))
+        }
+        return nil
+    }
     func textWeight(_ normal: Font.Weight = .regular) -> Font.Weight { usesBoldText ? .bold : normal }
     var effectiveIconSize: Double { CalendarMetrics.iconSize(preferences.iconSize) }
     var calendarPanelHeight: CGFloat {
@@ -124,18 +172,43 @@ import ServiceManagement
             height + weekLayout(dates[start..<start+7]).height + CalendarMetrics.weekSpacing
         }
         let chromeHeight = p.clock ? (p.traditional == "hidden" ? 129.0 : 140.0) : 116.0
-        return min(screen - 65, chromeHeight + gridHeight + calendarDateDetailsHeight + (comparison ? 160 : 0))
+        return min(screen - 65, chromeHeight + gridHeight + calendarDateDetailsHeight + (comparison ? 180 : 0))
     }
-    func weekLayout(_ dates: ArraySlice<Date>) -> (icons: Bool, secondaryLabels: Bool, height: CGFloat) {
+    func weekLayout(_ dates: ArraySlice<Date>) -> (icons: Bool, secondaryLabels: Bool, seasonLine: Bool, height: CGFloat) {
         let p = preferences
-        let hasTerm = dates.contains { SolarTerms.on($0,engine:engine) != nil }
+        let needsTerm = !p.lunar || (p.termIcons && p.zodiac == "hidden")
+        let hasTerm = needsTerm && dates.contains { SolarTerms.on($0,engine:engine) != nil }
         let icons = p.zodiac != "hidden" || (p.termIcons && hasTerm)
-        let secondaryLabels = p.lunar || hasTerm || (p.festivals && dates.contains { engine.festival($0) != nil })
-        return (icons,secondaryLabels,CalendarMetrics.dayCellHeight(compact:p.compact,icons:icons,secondaryLabels:secondaryLabels))
+        // A period lasts at least nine days. If it starts this week, it is
+        // still active on the last day, whose one-based count gives the offset.
+        let start: Date? = dates.last.flatMap { last in
+            let fu = p.showSanFu != false ? SanFu(date:last,engine:engine)?.day : nil
+            let nine = p.showWinterNine != false ? WinterNine(date:last,engine:engine)?.day : nil
+            guard let day = fu ?? nine, day <= dates.count else { return nil }
+            return dates[dates.endIndex - day]
+        }
+        let seasonLine = p.festivals && start.map {
+            dayNames($0,term:SolarTerms.on($0,engine:engine)).count > 1
+        } == true
+        let secondaryLabels = p.lunar || hasTerm || start != nil
+            || (p.festivals && dates.contains { engine.festival($0) != nil })
+        let height = CalendarMetrics.dayCellHeight(compact:p.compact,icons:icons,secondaryLabels:secondaryLabels)
+        return (icons,secondaryLabels,seasonLine,height + (seasonLine ? 12 : 0))
+    }
+    func dayNames(_ date: Date,lunar: LunarDate? = nil,term: SolarTerm?) -> [String] {
+        var names = preferences.festivals ? engine.festivals(date,lunarDate:lunar) : []
+        if let term { names.append(term.name) }
+        return names
+    }
+    var overlappingDayNames: String? {
+        guard preferences.festivals else { return nil }
+        let names = dayNames(selected,term:SolarTerms.on(selected,engine:engine))
+        return names.count > 1 ? names.joined(separator:" · ") : nil
     }
     var calendarDateDetailsHeight: CGFloat {
         let p = preferences
         var height = 42.0
+        if overlappingDayNames != nil { height += 22 }
         if p.lunar || p.showYear || p.showGanZhi { height += 22 }
         if p.showDayProgress { height += 50 }
         if p.showCapsule {
@@ -162,7 +235,7 @@ import ServiceManagement
         return color(ThemeColors.ink(accentName,dark:dark))
     }
     var selectionColor: Color { color(ThemeColors.selection(accentName)) }
-    func calendarInk(_ name: String,scheme: ColorScheme) -> Color { color(ThemeColors.ink(name,dark:scheme == .dark)) }
+    func calendarInk(_ name: String? = nil,scheme: ColorScheme) -> Color { color(ThemeColors.ink(name ?? accentName,dark:scheme == .dark)) }
     private func color(_ rgb: CalendarCore.RGBColor) -> Color { Color(.sRGB,red:rgb.red,green:rgb.green,blue:rgb.blue,opacity:1) }
     var colorScheme: ColorScheme? { preferences.theme == "system" ? nil : preferences.theme == "dark" ? .dark : .light }
     private static func nonemptyNoteDates(_ document: NoteDocument) -> Set<String> {
@@ -183,6 +256,8 @@ import ServiceManagement
             try document.validate()
             let data = try document.encoded(pretty:false)
             defaults.set(data,forKey:"notes.v3")
+            // A managed preference or rejected write can leave the previous value in place.
+            guard defaults.data(forKey:"notes.v3") == data else { throw CocoaError(.fileWriteUnknown) }
             noteDocument = document
             return true
         } catch { message("保存失败：\(error.localizedDescription)"); return false }
@@ -250,7 +325,12 @@ import ServiceManagement
     }
     func render(_ template: String, at date: Date) -> String { DateFormats.render(template,date:date,engine:engine,iso:preferences.isoWeek) }
     func copy(_ template: String, date: Date = Date()) {
-        copyText(render(template,at:date))
+        let value = render(template,at:date)
+        guard !value.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty else {
+            message("当前格式没有可复制的内容")
+            return
+        }
+        copyText(value)
     }
     @discardableResult func copyText(_ text: String) -> Bool {
         pasteboard.clearContents()
@@ -275,6 +355,7 @@ import ServiceManagement
         objectWillChange.send()
     }
     func refreshHolidays(force: Bool = false) {
+        guard let holidayRepository else { return }
         holidayUpdatesEnabled = true
         guard !holidayUpdatingAll else { return }
         let refreshID = UUID()
@@ -282,6 +363,7 @@ import ServiceManagement
         holidayUpdatingAll = force
         holidayUpdating = true
         let year = selectedYear
+        let monthNumber = engine.calendar.component(.month,from:month)
         holidayStatus = force ? "正在检查全部已发布年份…" : "正在检查 \(year) 年的调休数据…"
         Task {
             defer {
@@ -297,26 +379,58 @@ import ServiceManagement
             }
             applyHolidayRecords(await holidayRepository.cachedRecords())
             if holidayRefreshID == refreshID && (force || selectedYear == year) { holidayStatus = status }
+            guard !force, holidayRefreshID == refreshID else { return }
+            // A January/December grid can contain dates outside the displayed year.
+            if monthNumber == 1 { await ensureHolidayYears([year - 1]) }
+            if monthNumber == 12 { await ensureHolidayYears([year + 1]) }
         }
+    }
+    func canLoadHolidayYear(_ year: Int) -> Bool {
+        year >= 2007 && year <= engine.calendar.component(.year,from:currentDay) + 1
+    }
+    func ensureHolidayYears(_ years: Set<Int>) async {
+        guard let holidayRepository else { return }
+        let requested = years.filter(canLoadHolidayYear)
+        guard !requested.isEmpty else { return }
+        applyHolidayRecords(await holidayRepository.cachedRecords())
+        for year in requested.sorted() {
+            guard !Task.isCancelled else { return }
+            _ = await holidayRepository.load(year:year)
+        }
+        applyHolidayRecords(await holidayRepository.cachedRecords())
     }
     private func applyHolidayRecords(_ records: [HolidayYearRecord]) {
         var calendar = HolidayCalendar()
         for record in records.sorted(by: { $0.year < $1.year }) {
-            calendar.entries.merge(record.entries) { _, new in new }
+            let prefix = "\(record.year)-"
+            let entries = record.entries.filter { $0.key.hasPrefix(prefix) }
+            guard !entries.isEmpty else { continue }
+            if calendar.coveredYears.contains(record.year) {
+                // A missing or partial cached year cannot supersede a complete bundled plan.
+                guard record.complete, entries.count == record.entries.count else { continue }
+                calendar.entries = calendar.entries.filter { !$0.key.hasPrefix(prefix) }
+            }
+            calendar.entries.merge(entries) { _, new in new }
             if record.complete { calendar.coveredYears.insert(record.year) }
         }
         if calendar.entries != holidays.entries || calendar.coveredYears != holidays.coveredYears { holidays = calendar }
     }
+    func noteBackupData() throws -> Data {
+        if notesReadOnly {
+            guard let original = defaults.data(forKey:notesSourceKey) else { throw CocoaError(.fileReadNoSuchFile) }
+            return original
+        }
+        activeNoteDraft?.commitEditorText()
+        let source = activeNoteDraft?.document.cleaned() ?? noteDocument
+        try source.validate()
+        return try source.encoded()
+    }
     func exportNotes() {
         let panel = NSSavePanel(); panel.nameFieldStringValue = AppBrand.noteExportName + ".json"
-        guard NoteSaveDialog.run(panel) == .OK, let url = panel.url else { return }
+        guard AppFileDialog.run(panel) == .OK, let url = panel.url else { return }
         do {
-            let data: Data
-            if notesReadOnly {
-                guard let original = defaults.data(forKey:notesSourceKey) else { throw CocoaError(.fileReadNoSuchFile) }
-                data = original
-            } else { data = try noteDocument.encoded() }
-            try data.write(to:url,options:.atomic); message("小记已导出")
+            try noteBackupData().write(to:url,options:.atomic)
+            message("小记已导出")
         }
         catch { message("导出失败：\(error.localizedDescription)") }
     }
